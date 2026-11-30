@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +76,8 @@ func TestSendToDiscord(t *testing.T) {
 	defer server.Close()
 	r, mock := newMockReporter(t, ReporterConfig{DiscordWebhookURL: server.URL})
 	// A report with no incidents still produces the summary card.
+	mock.ExpectQuery("SELECT discord_payload FROM reports").WithArgs("rpt-1").
+		WillReturnRows(sqlmock.NewRows([]string{"discord_payload"}).AddRow(nil))
 	mock.ExpectQuery("SELECT ri.incident_id, ri.inclusion_reason").
 		WithArgs("rpt-1").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "inclusion_reason"}))
@@ -96,6 +97,8 @@ func TestSendToDiscordReturnsStatusError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
 	defer server.Close()
 	r, mock := newMockReporter(t, ReporterConfig{DiscordWebhookURL: server.URL})
+	mock.ExpectQuery("SELECT discord_payload FROM reports").WithArgs("rpt-1").
+		WillReturnRows(sqlmock.NewRows([]string{"discord_payload"}).AddRow(nil))
 	mock.ExpectQuery("SELECT ri.incident_id, ri.inclusion_reason").
 		WithArgs("rpt-1").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "inclusion_reason"}))
@@ -361,27 +364,84 @@ func TestPlainIncidentCardUsesSeverityBadgeWithoutHardcodedRed(t *testing.T) {
 	require.NotContains(t, sb.String(), "🔴 Severity:")
 }
 
-func TestImmediatePlainReportSkipsPeriodSummaryProviders(t *testing.T) {
-	var calls int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&calls, 1)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
+func TestImmediatePlainReportSkipsPeriodSummary(t *testing.T) {
+	r := &Reporter{config: ReporterConfig{ReportTemplate: "v2"}}
+	content := r.generateReportContent(models.Report{ReportType: "high_severity", Timezone: "UTC"}, nil, nil, nil, -1)
 
-	r, _ := newMockReporter(t, ReporterConfig{
-		PrometheusURL: server.URL, AvailabilityMetric: "up",
-		InvestigatorURL: server.URL, SummaryTimeout: time.Second,
-		ReportTemplate: "v2",
-	})
-	content, err := r.generateReportContent(
-		context.Background(), "high_severity",
-		time.Now().Add(-time.Hour), time.Now(), "UTC",
-		nil, nil, nil, time.Now(),
-	)
-
-	require.NoError(t, err)
-	require.Zero(t, atomic.LoadInt32(&calls))
 	require.NotContains(t, content, "Availability")
 	require.NotContains(t, content, "**Summary**")
+}
+
+func TestReportAvailabilityRequiresOneCompleteServiceSeries(t *testing.T) {
+	for _, tc := range []struct {
+		name, results string
+		availability  float64
+	}{
+		{"complete", `[{"value":[1,"0.995"]}]`, 99.5},
+		{"missing", `[]`, -1},
+		{"multiple", `[{"value":[1,"1"]},{"value":[1,"0"]}]`, -1},
+		{"invalid", `[{"value":[1,"NaN"]}]`, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				query := req.URL.Query().Get("query")
+				if !strings.Contains(query, "count_over_time(checkout:availability[3600s]) == 60") ||
+					!strings.Contains(query, "count(avg_over_time(checkout:availability[3600s])) == 1") {
+					t.Errorf("coverage gates missing: %s", query)
+				}
+				_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":` + tc.results + "}}"))
+			}))
+			defer server.Close()
+			r, _ := newMockReporter(t, ReporterConfig{
+				PrometheusURL: server.URL, AvailabilityMetric: "checkout:availability",
+				AvailabilitySampleInterval: time.Minute,
+			})
+			now := time.Now()
+			require.Equal(t, tc.availability, r.getAvailabilityMetric(context.Background(), now.Add(-time.Hour), now))
+			r.config.AvailabilityMetric = "up"
+			require.Equal(t, -1.0, r.getAvailabilityMetric(context.Background(), now.Add(-time.Hour), now))
+		})
+	}
+}
+
+func TestDailyReportAndDiscordUseSameSnapshotOnRedelivery(t *testing.T) {
+	posted := make(chan json.RawMessage, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var body json.RawMessage
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			t.Errorf("decode Discord payload: %v", err)
+		}
+		posted <- body
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	r, mock := newMockReporter(t, ReporterConfig{DiscordWebhookURL: server.URL, ReportTemplate: "v2"})
+	report := models.Report{ID: "digest_1", ReportType: "daily", Timezone: "Asia/Jakarta"}
+	incidents := []models.Incident{
+		{ID: "inc_1", Title: "TestAlert", Status: "open", Severity: "warning"},
+		{ID: "inc_2", Title: "Recovered", Status: "resolved", Severity: "warning"},
+		{ID: "inc_3", Title: "Suppressed", Status: "suppressed", Severity: "warning"},
+	}
+	content := r.generateReportContent(report, incidents, nil, nil, -1)
+	message := r.renderDiscordMessage(report, incidents, nil, nil, -1)
+	for _, body := range []string{content, message.Embeds[0].Description} {
+		require.Contains(t, body, "1 remain open or under investigation and 1 resolved")
+		require.Contains(t, body, "1 suppressed")
+		require.Contains(t, body, "TestAlert")
+		require.Contains(t, body, "Availability: unavailable")
+	}
+	payload, err := json.Marshal(message)
+	require.NoError(t, err)
+
+	report.DiscordPayload = payload
+	require.NoError(t, r.sendToDiscord(context.Background(), report))
+
+	incidents[0].Status = "resolved"
+	report.DiscordPayload = nil
+	mock.ExpectQuery("SELECT discord_payload FROM reports").WithArgs(report.ID).
+		WillReturnRows(sqlmock.NewRows([]string{"discord_payload"}).AddRow(payload))
+	require.NoError(t, r.sendToDiscord(context.Background(), report))
+	require.Len(t, posted, 2)
+	require.JSONEq(t, string(<-posted), string(<-posted))
+	require.NoError(t, mock.ExpectationsWereMet())
 }

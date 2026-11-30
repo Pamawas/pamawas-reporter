@@ -171,6 +171,9 @@ func deterministicDailySummary(incidents []models.Incident) string {
 		"%d incidents were recorded, %d remain open or under investigation and %d resolved.",
 		len(incidents), open, resolved,
 	)
+	if suppressed := len(incidents) - open - resolved; suppressed > 0 {
+		summary += fmt.Sprintf(" %d suppressed.", suppressed)
+	}
 	if highestOpen != nil {
 		target := affectedLabel(*highestOpen)
 		if target != "" {

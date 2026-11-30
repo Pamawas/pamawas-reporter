@@ -47,6 +47,8 @@ func TestDailyReportIsOneDigestMessage(t *testing.T) {
 	}
 
 	r, mock := newMockReporter(t, ReporterConfig{DiscordWebhookURL: capture.URL})
+	mock.ExpectQuery("SELECT discord_payload FROM reports").WithArgs("test-id").
+		WillReturnRows(sqlmock.NewRows([]string{"discord_payload"}).AddRow(nil))
 	mock.ExpectQuery("SELECT ri.incident_id, ri.inclusion_reason").
 		WithArgs("test-id").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "inclusion_reason"}).
@@ -55,9 +57,9 @@ func TestDailyReportIsOneDigestMessage(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "title", "status", "started_at", "resolved_at",
 			"severity", "environment", "affected_services",
-			"correlation_policy", "correlation_version",
+			"correlation_policy", "correlation_version", "last_event_at",
 		}).AddRow(incidentID, "Monitoring Target Down", "open", time.Now(),
-			nil, "critical", "production", "{last-labs}", "service_time_window", 1))
+			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now()))
 
 	if err := r.sendToDiscord(context.Background(), report); err != nil {
 		t.Fatalf("sendToDiscord failed: %v", err)
@@ -126,6 +128,8 @@ func TestHighSeverityReportIsOneTriageCard(t *testing.T) {
 	}
 
 	r, mock := newMockReporter(t, ReporterConfig{DiscordWebhookURL: capture.URL})
+	mock.ExpectQuery("SELECT discord_payload FROM reports").WithArgs("test-id").
+		WillReturnRows(sqlmock.NewRows([]string{"discord_payload"}).AddRow(nil))
 	mock.ExpectQuery("SELECT ri.incident_id, ri.inclusion_reason").
 		WithArgs("test-id").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "inclusion_reason"}).
@@ -134,9 +138,9 @@ func TestHighSeverityReportIsOneTriageCard(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "title", "status", "started_at", "resolved_at",
 			"severity", "environment", "affected_services",
-			"correlation_policy", "correlation_version",
+			"correlation_policy", "correlation_version", "last_event_at",
 		}).AddRow(incidentID, "Monitoring Target Down", "open", time.Now(),
-			nil, "critical", "production", "{last-labs}", "service_time_window", 1))
+			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now()))
 	mock.ExpectQuery("SELECT incident_id, run_id").
 		WithArgs("test-id").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "run_id"}).
@@ -160,8 +164,9 @@ func TestHighSeverityReportIsOneTriageCard(t *testing.T) {
 	card, _ := embeds[0].(map[string]interface{})
 	require.Equal(t, float64(0xE74C3C), card["color"], "critical incident card must be red")
 	desc, _ := card["description"].(string)
-	require.Contains(t, desc, "Supporting evidence")
+	require.Contains(t, desc, "Observation")
 	require.Contains(t, desc, "CPU load spiked to 17")
+	require.NotContains(t, desc, "Investigation unavailable")
 	require.NotContains(t, desc, "Availability:")
 }
 

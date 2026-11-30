@@ -32,17 +32,18 @@ const (
 
 // Report represents a generated report
 type Report struct {
-	ID              string    `json:"id"`
-	RequestID       string    `json:"request_id"`
-	ReportType      string    `json:"report_type"`
-	PeriodStart     time.Time `json:"period_start"`
-	PeriodEnd       time.Time `json:"period_end"`
-	Timezone        string    `json:"timezone"`
-	TemplateVersion string    `json:"template_version"`
-	Content         string    `json:"content"`
-	GeneratedAt     time.Time `json:"generated_at"`
-	Status          string    `json:"status"`
-	CreatedAt       time.Time `json:"created_at"`
+	ID              string          `json:"id"`
+	RequestID       string          `json:"request_id"`
+	ReportType      string          `json:"report_type"`
+	PeriodStart     time.Time       `json:"period_start"`
+	PeriodEnd       time.Time       `json:"period_end"`
+	Timezone        string          `json:"timezone"`
+	TemplateVersion string          `json:"template_version"`
+	Content         string          `json:"content"`
+	DiscordPayload  json.RawMessage `json:"-"`
+	GeneratedAt     time.Time       `json:"generated_at"`
+	Status          string          `json:"status"`
+	CreatedAt       time.Time       `json:"created_at"`
 }
 
 // ReportPayload represents the payload sent from scheduler to reporter

@@ -51,6 +51,7 @@ func NewHandler(db *sql.DB, cfg config.Config, m *metrics.Metrics) *Handler {
 		HighSeverityInvestigationTimeout: cfg.HighSeverityInvestigationTimeout,
 		PrometheusURL:                    cfg.PrometheusURL,
 		AvailabilityMetric:               cfg.AvailabilityMetric,
+		AvailabilitySampleInterval:       cfg.AvailabilitySampleInterval,
 		ReportTemplate:                   cfg.ReportTemplate,
 		ServiceToken:                     cfg.ServiceToken,
 		InvestigatorURL:                  cfg.InvestigatorURL,

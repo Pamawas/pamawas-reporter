@@ -34,7 +34,8 @@ type Config struct {
 	// Base URL of Prometheus server for querying availability metrics.
 	PrometheusURL string
 	// Prometheus metric name used to compute availability (e.g. "up").
-	AvailabilityMetric string
+	AvailabilityMetric         string
+	AvailabilitySampleInterval time.Duration
 	// Report rendering template: "v1" (legacy plain text) or "v2" (Uptime Kuma-style card layout).
 	ReportTemplate string
 	// Base URL of the investigator service, which owns all LLM usage. The daily
@@ -118,6 +119,9 @@ func Load() Config {
 	if err := v.BindEnv("availability_metric", "AVAILABILITY_METRIC", "PAMAWAS_REPORTER_AVAILABILITY_METRIC"); err != nil {
 		panic(fmt.Sprintf("failed to bind AVAILABILITY_METRIC env: %v", err))
 	}
+	if err := v.BindEnv("availability_sample_interval", "AVAILABILITY_SAMPLE_INTERVAL", "PAMAWAS_REPORTER_AVAILABILITY_SAMPLE_INTERVAL"); err != nil {
+		panic(fmt.Sprintf("failed to bind AVAILABILITY_SAMPLE_INTERVAL env: %v", err))
+	}
 	if err := v.BindEnv("report_template", "REPORT_TEMPLATE", "PAMAWAS_REPORTER_REPORT_TEMPLATE"); err != nil {
 		panic(fmt.Sprintf("failed to bind REPORT_TEMPLATE env: %v", err))
 	}
@@ -182,6 +186,7 @@ func Load() Config {
 		HighSeverityInvestigationTimeout: v.GetDuration("high_severity_investigation_timeout"),
 		PrometheusURL:                    v.GetString("prometheus_url"),
 		AvailabilityMetric:               v.GetString("availability_metric"),
+		AvailabilitySampleInterval:       v.GetDuration("availability_sample_interval"),
 		ReportTemplate:                   v.GetString("report_template"),
 		ServiceToken:                     v.GetString("service_token"),
 		InvestigatorURL:                  v.GetString("investigator_url"),

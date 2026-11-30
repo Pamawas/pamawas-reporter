@@ -61,7 +61,8 @@ go run main.go
 | `LOG_LEVEL` | debug, info, warn, error | `info` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Tempo OTLP gRPC endpoint | `tempo:4317` |
 | `PROMETHEUS_URL` | Base URL of the Prometheus server for availability queries | Optional |
-| `AVAILABILITY_METRIC` | Prometheus metric name used to compute availability (e.g. `up`) | Optional |
+| `AVAILABILITY_METRIC` | Named service-level Prometheus recording rule | Optional |
+| `AVAILABILITY_SAMPLE_INTERVAL` | Evaluation cadence of that recording rule (for example `1m`) | Required to report availability |
 | `REPORT_TEMPLATE` | Report template: `v1` (legacy plain text) or `v2` (Uptime Kuma-style card layout) | `v1` |
 
 ## API Endpoints
@@ -84,16 +85,16 @@ go run main.go
 
 ## Availability Metric
 
-When `PROMETHEUS_URL` and `AVAILABILITY_METRIC` are both set, the reporter queries Prometheus for the configured metric (e.g. `up`) over each report's time window using `avg_over_time(<metric>[<duration>])`. The result is converted to a percentage and included in the report:
+Set `PROMETHEUS_URL`, `AVAILABILITY_METRIC`, and `AVAILABILITY_SAMPLE_INTERVAL` together. The recording rule should define the service scope and aggregate its inputs into one series of values between zero and one, emitting a sample at each evaluation. The reporter averages the samples over the daily report period after checking series cardinality, cadence coverage, and value bounds. For example, a complete series for `checkout:availability` can produce the following line.
 
 ```
-Infrastructure was 99.50% available during this period.
+Availability (checkout:availability): 99.50%
 ```
 
-If either variable is unset, the report falls back to:
+The report shows the following when the service-level configuration is absent, when the configured metric is bare `up`, or when the period has missing or ambiguous data.
 
 ```
-Availability: unavailable (no named availability metric configured)
+Availability: unavailable
 ```
 
 ## Building

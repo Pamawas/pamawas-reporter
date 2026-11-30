@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,8 +59,9 @@ type ReporterConfig struct {
 	DiscordRateLimitDelay time.Duration
 	// Base URL of Prometheus server for querying availability metrics.
 	PrometheusURL string
-	// Prometheus metric name used to compute availability (e.g. "up").
-	AvailabilityMetric string
+	// A single 0/1 service-level recording rule and its evaluation cadence.
+	AvailabilityMetric         string
+	AvailabilitySampleInterval time.Duration
 	// Report rendering template: "v1" (legacy plain text) or "v2" (Uptime Kuma-style card layout).
 	ReportTemplate string
 	// ServiceToken authenticates calls to sibling services (the investigator)
@@ -155,6 +158,11 @@ func (r *Reporter) ProcessReportRequest(ctx context.Context, payload models.Repo
 		return nil, fmt.Errorf("unknown report type: %s", payload.ReportType)
 	}
 
+	incidents, err := r.getIncidentsByIDs(ctx, incidentIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load report incidents: %w", err)
+	}
+
 	// Freeze one full-investigation run per incident before rendering. The same
 	// snapshot timestamp is stored on the report and each selected run ID is
 	// persisted in report_incidents, so a verification finishing concurrently
@@ -171,12 +179,6 @@ func (r *Reporter) ProcessReportRequest(ctx context.Context, payload models.Repo
 		incidentEvidence = make(map[string][]models.Evidence)
 	}
 
-	// Generate report content
-	reportContent, err := r.generateReportContent(ctx, payload.ReportType, periodStart, periodEnd, payload.Timezone, incidentIDs, incidentEvidence, inclusionReasons, snapshotAt)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate report content: %w", err)
-	}
-
 	// Create report record
 	report := models.Report{
 		ID:              uuid.NewString(),
@@ -186,10 +188,21 @@ func (r *Reporter) ProcessReportRequest(ctx context.Context, payload models.Repo
 		PeriodEnd:       periodEnd,
 		Timezone:        payload.Timezone,
 		TemplateVersion: fmt.Sprintf("pamawas-report-%s", r.config.ReportTemplate),
-		Content:         reportContent,
 		GeneratedAt:     snapshotAt,
 		Status:          models.ReportStatusGenerated,
 		CreatedAt:       snapshotAt,
+	}
+	availability := -1.0
+	if report.ReportType == "daily" {
+		availability = r.getAvailabilityMetric(ctx, periodStart, periodEnd)
+	}
+	report.Content = r.generateReportContent(report, incidents, incidentEvidence, inclusionReasons, availability)
+	if r.config.DiscordWebhookURL != "" {
+		message := r.renderDiscordMessage(report, incidents, inclusionReasons, incidentEvidence, availability)
+		report.DiscordPayload, err = json.Marshal(message)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal Discord payload: %w", err)
+		}
 	}
 
 	// Persist report and report_incidents transactionally
@@ -537,51 +550,16 @@ var ErrIncidentNotFound = errors.New("incident not found")
 
 // generateReportContent generates the report content with honest rendering
 func (r *Reporter) generateReportContent(
-	ctx context.Context,
-	reportType string,
-	periodStart, periodEnd time.Time,
-	timezone string,
-	incidentIDs []string,
+	report models.Report,
+	incidents []models.Incident,
 	incidentEvidence map[string][]models.Evidence,
 	inclusionReasons map[string]string,
-	generatedAt time.Time,
-) (string, error) {
-
-	// Load incident details
-	incidents, err := r.getIncidentsByIDs(ctx, incidentIDs)
-	if err != nil {
-		return "", err
-	}
-
+	availability float64,
+) string {
 	var sb strings.Builder
-
-	writeReportHeader(&sb, reportType, periodStart, periodEnd, timezone)
-
-	// Daily reports carry period-level context. Immediate incident reports are
-	// deterministic and incident-only: period availability and an LLM-written
-	// day summary do not describe the incident and can contradict its evidence.
-	if reportType == "daily" {
-		totalIncidents := len(incidents)
-		needsAttention, resolvedCount := countIncidentStatuses(incidents)
-		availability := r.getAvailabilityMetric(ctx, periodStart, periodEnd)
-		if availability >= 0 {
-			fmt.Fprintf(&sb, "Infrastructure was %.2f%% available during this period.\n", availability)
-		} else {
-			sb.WriteString("Availability: unavailable (no named availability metric configured)\n")
-		}
-		fmt.Fprintf(&sb, "%d incidents occurred. %d need attention. %d resolved.\n\n",
-			totalIncidents, needsAttention, resolvedCount)
-
-		if summary := r.summarizeDay(ctx, models.Report{
-			ReportType:  reportType,
-			PeriodStart: periodStart,
-			PeriodEnd:   periodEnd,
-			Timezone:    timezone,
-		}, incidents); summary != "" {
-			sb.WriteString("**Summary**\n")
-			sb.WriteString(summary)
-			sb.WriteString("\n\n")
-		}
+	writeReportHeader(&sb, report.ReportType, report.PeriodStart, report.PeriodEnd, report.Timezone)
+	if report.ReportType == "daily" {
+		fmt.Fprintf(&sb, "%s\n%s\n\n", r.availabilityLine(availability), deterministicDailySummary(incidents))
 	}
 
 	// Split incidents into unresolved (needs attention) and solved sections
@@ -597,14 +575,14 @@ func (r *Reporter) generateReportContent(
 
 	// Incident details, divided into unresolved and solved sections
 	if r.config.ReportTemplate == "v2" {
-		writeIncidentDetailsV2(&sb, unresolved, solved, incidentEvidence, inclusionReasons, timezone)
+		writeIncidentDetailsV2(&sb, unresolved, solved, incidentEvidence, inclusionReasons, report.Timezone)
 	} else {
 		writeIncidentDetails(&sb, unresolved, solved, incidentEvidence, inclusionReasons)
 	}
 
-	fmt.Fprintf(&sb, "---\nTemplate: pamawas-report-%s | Generated: %s\n", r.config.ReportTemplate, generatedAt.In(loadLocation(timezone)).Format("2006-01-02 15:04:05 MST"))
+	fmt.Fprintf(&sb, "---\nTemplate: %s | Generated: %s\n", report.TemplateVersion, report.GeneratedAt.In(loadLocation(report.Timezone)).Format("2006-01-02 15:04:05 MST"))
 
-	return sb.String(), nil
+	return sb.String()
 }
 
 // writeReportHeader writes the report title and period header based on type.
@@ -953,6 +931,9 @@ func writeIncidentCardV2(sb *strings.Builder, inc models.Incident, evList []mode
 	fmt.Fprintf(sb, "🌍 Environment: %s\n", envLine)
 	fmt.Fprintf(sb, "🔗 Correlation: %s\n", corrLine)
 	fmt.Fprintf(sb, "📅 Started: %s\n", startedStr)
+	if !inc.LastEventAt.IsZero() && !inc.LastEventAt.Equal(inc.StartedAt) && !inc.LastEventAt.Equal(inc.ResolvedAt) {
+		fmt.Fprintf(sb, "Latest event: %s\n", inc.LastEventAt.In(loadLocation(timezone)).Format("2006-01-02 15:04:05 MST"))
+	}
 	if resolvedStr != "" {
 		fmt.Fprintf(sb, "✅ Resolved: %s\n", resolvedStr)
 	}
@@ -963,8 +944,8 @@ func writeIncidentCardV2(sb *strings.Builder, inc models.Incident, evList []mode
 	} else {
 		sb.WriteString("🔍 **Investigation Findings:**\n")
 		for _, ev := range evList {
-			fmt.Fprintf(sb, "• %s %s (%.0f%%) %s\n",
-				evidenceIcon(ev.Type), strings.ToUpper(ev.Type), ev.Confidence*100, ev.Content)
+			fmt.Fprintf(sb, "• %s %s %s%s\n",
+				evidenceIcon(ev.Type), strings.ToUpper(ev.Type), ev.Content, evidenceSourceSuffix(ev))
 		}
 	}
 
@@ -1036,6 +1017,9 @@ func (r *Reporter) loadIncidentTargets(ctx context.Context, incidentIDs []string
 		SELECT DISTINCT ON (ie.incident_id)
 			ie.incident_id,
 			COALESCE(
+				NULLIF(e.labels->>'ceph_daemon', ''),
+				CASE WHEN e.labels ? 'namespace' AND e.labels ? 'pod' AND e.labels ? 'container'
+					THEN NULLIF(concat_ws('/', e.labels->>'namespace', e.labels->>'pod', e.labels->>'container'), '') END,
 				NULLIF(e.labels->>'instance', ''),
 				NULLIF(e.labels->>'pod', ''),
 				NULLIF(e.labels->>'target', ''),
@@ -1048,6 +1032,7 @@ func (r *Reporter) loadIncidentTargets(ctx context.Context, incidentIDs []string
 		JOIN events e ON e.id = ie.event_id
 		WHERE ie.incident_id = ANY($1)
 		  AND (
+			(e.labels->>'ceph_daemon' IS NOT NULL AND e.labels->>'ceph_daemon' != '') OR
 			(e.labels->>'instance' IS NOT NULL AND e.labels->>'instance' != '') OR
 			(e.labels->>'pod' IS NOT NULL AND e.labels->>'pod' != '') OR
 			(e.labels->>'target' IS NOT NULL AND e.labels->>'target' != '') OR
@@ -1086,7 +1071,7 @@ func (r *Reporter) getIncidentsByIDs(ctx context.Context, incidentIDs []string) 
 	}
 
 	const query = `SELECT id, title, status, started_at, resolved_at, severity, environment,
-       affected_services, correlation_policy, correlation_version
+       affected_services, correlation_policy, correlation_version, last_event_at
 FROM incidents
 WHERE id = ANY($1)
 ORDER BY started_at DESC, id DESC`
@@ -1110,7 +1095,7 @@ ORDER BY started_at DESC, id DESC`
 		if err := rows.Scan(
 			&inc.ID, &inc.Title, &inc.Status, &inc.StartedAt, &resolvedAt,
 			&inc.Severity, &inc.Environment, &rawServices,
-			&inc.CorrelationPolicy, &inc.CorrelationVersion,
+			&inc.CorrelationPolicy, &inc.CorrelationVersion, &inc.LastEventAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1144,20 +1129,30 @@ ORDER BY started_at DESC, id DESC`
 	return incidents, nil
 }
 
-// getAvailabilityMetric queries Prometheus for the configured availability
-// metric (e.g. "up") and returns the average availability percentage over the
-// given period. Returns -1 if no metric is configured or the query fails.
+var prometheusMetricName = regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$")
+
+func (r *Reporter) availabilityLine(availability float64) string {
+	if availability < 0 {
+		return "Availability: unavailable"
+	}
+	return fmt.Sprintf("Availability (%s): %.2f%%", r.config.AvailabilityMetric, availability)
+}
+
+// getAvailabilityMetric accepts one complete service-level sample series.
 func (r *Reporter) getAvailabilityMetric(ctx context.Context, periodStart, periodEnd time.Time) float64 {
-	if r.config.PrometheusURL == "" || r.config.AvailabilityMetric == "" {
+	metric, cadence := r.config.AvailabilityMetric, r.config.AvailabilitySampleInterval
+	window := periodEnd.Sub(periodStart)
+	if r.config.PrometheusURL == "" || metric == "up" || !prometheusMetricName.MatchString(metric) ||
+		cadence < time.Second || window < cadence || window%cadence != 0 || window%time.Second != 0 {
 		return -1
 	}
 
-	// Query Prometheus for the average value of the availability metric over
-	// the reporting period. Using avg_over_time gives a percentage-like value
-	// for up/down metrics (1 = up, 0 = down).
+	// Reject partial coverage, ambiguous series, and values outside the unit interval.
+	selector := fmt.Sprintf("%s[%ds]", metric, window/time.Second)
+	avg := "avg_over_time(" + selector + ")"
 	query := url.Values{}
-	query.Set("query", fmt.Sprintf("avg_over_time(%s[%ds])",
-		r.config.AvailabilityMetric, int(periodEnd.Sub(periodStart).Seconds())))
+	query.Set("query", fmt.Sprintf("%s and on() (count(%s) == 1) and (count_over_time(%s) == %d) and (min_over_time(%s) >= 0) and (max_over_time(%s) <= 1)",
+		avg, avg, selector, window/cadence, selector, selector))
 	query.Set("time", periodEnd.Format(time.RFC3339))
 
 	apiURL := r.config.PrometheusURL + "/api/v1/query?" + query.Encode()
@@ -1204,7 +1199,7 @@ func (r *Reporter) getAvailabilityMetric(ctx context.Context, periodStart, perio
 		return -1
 	}
 
-	if result.Status != "success" || len(result.Data.Result) == 0 {
+	if result.Status != "success" || result.Data.ResultType != "vector" || len(result.Data.Result) != 1 {
 		log.Warn().Str("status", result.Status).Int("result_count", len(result.Data.Result)).
 			Msg("Prometheus availability query returned no results")
 		return -1
@@ -1221,17 +1216,11 @@ func (r *Reporter) getAvailabilityMetric(ctx context.Context, periodStart, perio
 	}
 
 	availability, err := strconv.ParseFloat(valStr, 64)
-	if err != nil {
-		log.Error().Err(err).Str("value", valStr).Msg("Failed to parse Prometheus availability value")
+	if err != nil || math.IsNaN(availability) || availability < 0 || availability > 1 {
 		return -1
 	}
 
-	// avg_over_time of "up" returns a fraction (0-1). Convert to percentage.
-	if availability > 0 && availability <= 1 {
-		availability *= 100
-	}
-
-	return availability
+	return 100 * availability
 }
 
 // persistReportWithIncidents persists the report and report_incidents in a transaction
@@ -1249,11 +1238,15 @@ func (r *Reporter) persistReportWithIncidents(ctx context.Context, report models
 	}()
 
 	// Insert report
+	var discordPayload any
+	if len(report.DiscordPayload) > 0 {
+		discordPayload = string(report.DiscordPayload)
+	}
 	_, err = tx.ExecContext(ctx, `
-		INSERT INTO reports (id, request_id, report_type, period_start, period_end, timezone, template_version, content, generated_at, status, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		INSERT INTO reports (id, request_id, report_type, period_start, period_end, timezone, template_version, content, generated_at, status, created_at, discord_payload)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`, report.ID, report.RequestID, report.ReportType, report.PeriodStart, report.PeriodEnd,
-		report.Timezone, report.TemplateVersion, report.Content, report.GeneratedAt, report.Status, report.CreatedAt)
+		report.Timezone, report.TemplateVersion, report.Content, report.GeneratedAt, report.Status, report.CreatedAt, discordPayload)
 	if err != nil {
 		return err
 	}
@@ -1597,17 +1590,26 @@ func (r *Reporter) sendToDiscord(ctx context.Context, report models.Report) erro
 		return nil
 	}
 
-	message, err := r.buildDiscordMessage(ctx, report)
-	if err != nil {
-		return fmt.Errorf("failed to render Discord embeds: %w", err)
+	payloadBytes := report.DiscordPayload
+	if len(payloadBytes) == 0 {
+		var stored []byte
+		if err := r.db.QueryRowContext(ctx, "SELECT discord_payload FROM reports WHERE id = $1", report.ID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("failed to load Discord payload: %w", err)
+		}
+		payloadBytes = stored
+	}
+	if len(payloadBytes) == 0 {
+		message, err := r.buildDiscordMessage(ctx, report)
+		if err != nil {
+			return fmt.Errorf("failed to render Discord embeds: %w", err)
+		}
+		payloadBytes, err = json.Marshal(message)
+		if err != nil {
+			return fmt.Errorf("failed to marshal Discord payload: %w", err)
+		}
 	}
 
-	payloadBytes, err := json.Marshal(message)
-	if err != nil {
-		return fmt.Errorf("failed to marshal Discord payload: %w", err)
-	}
-
-	_, err = r.postDiscord(ctx, payloadBytes)
+	_, err := r.postDiscord(ctx, payloadBytes)
 	return err
 }
 

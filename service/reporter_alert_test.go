@@ -352,9 +352,7 @@ func TestTriageOrderPutsTheAnswerFirst(t *testing.T) {
 	}
 }
 
-// TestSingleIncidentCardReadsCauseThenActionsThenEvidence verifies the rendered
-// order, since that order is the whole point of the card.
-func TestSingleIncidentCardReadsCauseThenActionsThenEvidence(t *testing.T) {
+func TestSingleIncidentCardReadsObservationThenCauseThenAction(t *testing.T) {
 	evList := []models.Evidence{
 		{ID: "e1", Type: "fact", Content: "FACT BODY", Source: "loki", Confidence: 0.9},
 		{ID: "e2", Type: "likely_cause", Content: "CAUSE BODY", Source: "llm", Confidence: 0.95},
@@ -369,13 +367,12 @@ func TestSingleIncidentCardReadsCauseThenActionsThenEvidence(t *testing.T) {
 	desc := embed.Description
 	causeAt := strings.Index(desc, "Likely cause")
 	actionAt := strings.Index(desc, "Suggested actions")
-	evidenceAt := strings.Index(desc, "Supporting evidence")
-	if causeAt < 0 || actionAt < 0 || evidenceAt < 0 {
+	observationAt := strings.Index(desc, "Observation")
+	if causeAt < 0 || actionAt < 0 || observationAt < 0 {
 		t.Fatalf("missing a section; got:\n%s", desc)
 	}
-	if !(causeAt < actionAt && actionAt < evidenceAt) {
-		t.Fatalf("sections out of triage order (cause=%d actions=%d evidence=%d):\n%s",
-			causeAt, actionAt, evidenceAt, desc)
+	if !(observationAt < causeAt && causeAt < actionAt) {
+		t.Fatalf("sections out of triage order:\n%s", desc)
 	}
 }
 
@@ -392,8 +389,8 @@ func TestPartialInvestigationCardShowsCauseAssessmentAndActions(t *testing.T) {
 	})
 	causeAt := strings.Index(embed.Description, "Cause assessment")
 	actionAt := strings.Index(embed.Description, "Suggested actions")
-	evidenceAt := strings.Index(embed.Description, "Supporting evidence")
-	if causeAt < 0 || actionAt <= causeAt || evidenceAt <= actionAt {
+	observationAt := strings.Index(embed.Description, "Observation")
+	if observationAt < 0 || causeAt <= observationAt || actionAt <= causeAt {
 		t.Fatalf("missing or misplaced partial-report sections: %s", embed.Description)
 	}
 	if strings.Contains(embed.Description, "Likely cause") {
@@ -412,7 +409,7 @@ func TestSourceGapIsNotRenderedAsSupportingEvidence(t *testing.T) {
 		{ID: "action", Type: "recommendation", Content: "Compare disk queue depth", Source: "system"},
 	})
 
-	supportAt := strings.Index(embed.Description, "Supporting evidence")
+	supportAt := strings.Index(embed.Description, "Observation")
 	gapAt := strings.Index(embed.Description, "Evidence gaps")
 	if supportAt < 0 || gapAt <= supportAt {
 		t.Fatalf("supporting evidence and gaps must be separate sections: %s", embed.Description)

@@ -109,15 +109,23 @@ func (r *Reporter) buildDiscordMessage(ctx context.Context, report models.Report
 		return nil, fmt.Errorf("failed to load report incidents: %w", err)
 	}
 
-	if report.ReportType == "daily" {
-		return r.buildDailyDigestMessage(ctx, report, incidents)
-	}
-
 	evidence, err := r.loadEvidenceForReport(ctx, report.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load evidence: %w", err)
+		if report.ReportType != "daily" {
+			return nil, fmt.Errorf("failed to load evidence: %w", err)
+		}
+		log.Error().Err(err).Msg("Failed to load findings for daily digest")
 	}
+	return r.renderDiscordMessage(report, incidents, inclusionReasons, evidence, -1), nil
+}
 
+func (r *Reporter) renderDiscordMessage(report models.Report, incidents []models.Incident, inclusionReasons map[string]string, evidence map[string][]models.Evidence, availability float64) *discordMessage {
+	if report.ReportType == "daily" {
+		return &discordMessage{
+			Username: "Pamawas Reporter",
+			Embeds:   []discordEmbed{r.buildDailyDigestEmbed(report, incidents, evidence, availability)},
+		}
+	}
 	if len(incidents) == 1 {
 		inc := incidents[0]
 		return &discordMessage{
@@ -125,10 +133,10 @@ func (r *Reporter) buildDiscordMessage(ctx context.Context, report models.Report
 			Embeds: []discordEmbed{
 				r.buildSingleIncidentEmbed(report, inc, evidence[inc.ID], inclusionReasons[inc.ID]),
 			},
-		}, nil
+		}
 	}
 
-	embeds := []discordEmbed{r.buildSummaryEmbed(ctx, report, incidents)}
+	embeds := []discordEmbed{r.buildSummaryEmbed(report, incidents)}
 	for _, inc := range incidents {
 		if len(embeds) >= discordMaxEmbeds {
 			log.Warn().
@@ -140,7 +148,7 @@ func (r *Reporter) buildDiscordMessage(ctx context.Context, report models.Report
 		embeds = append(embeds, buildIncidentEmbed(report, inc, evidence[inc.ID], inclusionReasons[inc.ID]))
 	}
 
-	return &discordMessage{Username: "Pamawas Reporter", Embeds: embeds}, nil
+	return &discordMessage{Username: "Pamawas Reporter", Embeds: embeds}
 }
 
 // buildDailyDigestMessage renders the daily report as ONE morning digest card.
@@ -155,49 +163,18 @@ func (r *Reporter) buildDiscordMessage(ctx context.Context, report models.Report
 // a single message: webhooks cannot create threads (thread_name only works in
 // forum channels), so anything posted as "detail" would land in the channel and
 // recreate the wall of text.
-func (r *Reporter) buildDailyDigestMessage(ctx context.Context, report models.Report, incidents []models.Incident) (*discordMessage, error) {
+func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []models.Incident, evidence map[string][]models.Evidence, availability float64) discordEmbed {
 	open, recovered := splitByStatus(incidents)
 
-	return &discordMessage{
-		Username: "Pamawas Reporter",
-		Embeds:   []discordEmbed{r.buildDailyDigestEmbed(ctx, report, incidents, open, recovered)},
-	}, nil
-}
-
-// buildDailyDigestEmbed renders the digest itself: one scannable card.
-func (r *Reporter) buildDailyDigestEmbed(ctx context.Context, report models.Report, incidents, open, recovered []models.Incident) discordEmbed {
-	// The summary is fetched here, synchronously, so it is part of the message
-	// that goes out. It is never posted as a follow-up: a digest that arrives
-	// and then gains its headline a minute later is worse than one that never
-	// had one. summarizeDay is bounded by LLM_SUMMARY_TIMEOUT and returns ""
-	// on any failure, so delivery still happens on time without it.
-	summary := r.summarizeDay(ctx, report, incidents)
-
-	availability := r.getAvailabilityMetric(ctx, report.PeriodStart, report.PeriodEnd)
-	availabilityLine := "**Availability:** unavailable (no availability metric configured)"
-	if availability >= 0 {
-		availabilityLine = fmt.Sprintf("**Availability:** %.2f%%", availability)
-	}
-
 	var sb strings.Builder
-	if summary != "" {
-		sb.WriteString(plainTypography(summary))
-		sb.WriteString("\n\n")
-	}
-	fmt.Fprintf(&sb, "%s\n**%d incident(s)** · **%d** still open · **%d** recovered\n",
-		availabilityLine, len(incidents), len(open), len(recovered))
+	fmt.Fprintf(&sb, "%s\n%s\n", escapeDiscordMarkdown(r.availabilityLine(availability)), escapeDiscordMarkdown(deterministicDailySummary(incidents)))
 
 	// Needs-attention incidents are listed individually: each one is a thing
 	// someone must decide about today. Recovered ones are grouped by condition,
 	// because "Monitoring Target Down ×12" is what a reader needs from history,
 	// not twelve identical lines.
 	//
-	// Findings are loaded only for the open incidents. They are what the reader
-	// has to act on before starting the day; a recovered incident's cause is
-	// history, and 40 paragraphs of it would recreate the wall of text the
-	// digest exists to replace.
-	openEvidence := r.loadEvidenceForOpen(ctx, report.ID, open)
-	digestOpenSection(&sb, open, openEvidence)
+	digestOpenSection(&sb, open, evidence)
 	digestRecoveredSection(&sb, recovered)
 
 	if len(incidents) == 0 {
@@ -217,28 +194,6 @@ func (r *Reporter) buildDailyDigestEmbed(ctx context.Context, report models.Repo
 		Footer:      reportFooter(report),
 		Timestamp:   report.GeneratedAt.UTC().Format(time.RFC3339),
 	}
-}
-
-// loadEvidenceForOpen fetches findings for the incidents that are still open.
-//
-// A failure is logged and treated as "no findings": the digest must still go
-// out, and a missing cause line is better than a missing report.
-func (r *Reporter) loadEvidenceForOpen(ctx context.Context, reportID string, open []models.Incident) map[string][]models.Evidence {
-	if len(open) == 0 {
-		return nil
-	}
-	evidence, err := r.loadEvidenceForReport(ctx, reportID)
-	if err != nil {
-		log.Error().Err(err).Msg("Failed to load findings for open incidents; digest continues without them")
-		return nil
-	}
-	openEvidence := make(map[string][]models.Evidence, len(open))
-	for _, inc := range open {
-		if findings, ok := evidence[inc.ID]; ok {
-			openEvidence[inc.ID] = findings
-		}
-	}
-	return openEvidence
 }
 
 // digestOpenSection writes incidents that still need attention, grouped by
@@ -445,7 +400,7 @@ func splitByStatus(incidents []models.Incident) (open, recovered []models.Incide
 		switch inc.Status {
 		case "open", "investigating":
 			open = append(open, inc)
-		default:
+		case "resolved":
 			recovered = append(recovered, inc)
 		}
 	}
@@ -498,6 +453,11 @@ func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Inc
 	// fields alone always appear below the findings.
 	sb.WriteString(r.incidentHeadline(inc, report, evList))
 
+	if len(supporting) > 0 {
+		observation := supporting[0]
+		fmt.Fprintf(&sb, "\n**Observation**\n%s%s\n", clipSentence(observation.Content, cardEvidenceLimit), evidenceSourceSuffix(observation))
+		supporting = supporting[1:]
+	}
 	if cause != nil {
 		// Say which kind of claim this is. A hypothesis is the investigator
 		// admitting it did not converge, and presenting that under "Likely
@@ -534,7 +494,7 @@ func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Inc
 				clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
 		}
 	}
-	if cause == nil && len(actions) == 0 && len(supporting) == 0 && len(gaps) == 0 {
+	if len(evList) == 0 {
 		sb.WriteString("_🔍 Investigation unavailable_")
 	}
 
@@ -543,7 +503,7 @@ func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Inc
 	// how long it has been down, so those fields would repeat it in a second
 	// block below the findings. Keep only what the headline cannot carry:
 	// concrete target entity, exact timestamps and the incident ID.
-	embed.Fields = onlyFields(embed.Fields, "Target", "Started", "Resolved", "Downtime", "Incident ID")
+	embed.Fields = onlyFields(embed.Fields, "Target", "Started", "Latest event", "Resolved", "Downtime", "Incident ID")
 	embed.Footer = reportFooter(report)
 	embed.Timestamp = report.GeneratedAt.UTC().Format(time.RFC3339)
 	return embed
@@ -715,7 +675,7 @@ func remaining(list []models.Evidence, used models.Evidence) []models.Evidence {
 }
 
 // buildSummaryEmbed renders the report headline, availability, and counts.
-func (r *Reporter) buildSummaryEmbed(ctx context.Context, report models.Report, incidents []models.Incident) discordEmbed {
+func (r *Reporter) buildSummaryEmbed(report models.Report, incidents []models.Incident) discordEmbed {
 	needsAttention, _ := countIncidentStatuses(incidents)
 
 	title := "📅 Daily Infrastructure Report"
@@ -731,7 +691,7 @@ func (r *Reporter) buildSummaryEmbed(ctx context.Context, report models.Report, 
 
 	return discordEmbed{
 		Title:       truncateRunes(title, discordMaxTitle),
-		Description: truncateRunes(r.reportHeader(ctx, report, incidents), discordMaxDescription),
+		Description: truncateRunes(r.reportHeader(report, incidents), discordMaxDescription),
 		Color:       color,
 		Footer:      reportFooter(report),
 		Timestamp:   report.GeneratedAt.UTC().Format(time.RFC3339),
@@ -740,22 +700,13 @@ func (r *Reporter) buildSummaryEmbed(ctx context.Context, report models.Report, 
 
 // reportHeader renders the lines that describe the report itself: availability,
 // incident counts, and the period covered.
-func (r *Reporter) reportHeader(ctx context.Context, report models.Report, incidents []models.Incident) string {
+func (r *Reporter) reportHeader(report models.Report, incidents []models.Incident) string {
 	needsAttention, resolvedCount := countIncidentStatuses(incidents)
-
-	// Availability is only claimed when a real metric backs it; otherwise the
-	// report states it is unavailable rather than inventing a percentage.
-	availability := r.getAvailabilityMetric(ctx, report.PeriodStart, report.PeriodEnd)
-	availabilityLine := "**Availability:** unavailable (no availability metric configured)"
-	if availability >= 0 {
-		availabilityLine = fmt.Sprintf("**Availability:** %.2f%%", availability)
-	}
 
 	periodStart := report.PeriodStart.In(loadLocation(report.Timezone)).Format("2006-01-02 15:04 MST")
 	periodEnd := report.PeriodEnd.In(loadLocation(report.Timezone)).Format("2006-01-02 15:04 MST")
 
 	return strings.Join([]string{
-		availabilityLine,
 		fmt.Sprintf("**Incidents:** %d total · **%d** need attention · **%d** resolved",
 			len(incidents), needsAttention, resolvedCount),
 		"",
@@ -812,6 +763,13 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 		Value:  inc.StartedAt.In(loc).Format("2006-01-02 15:04:05 MST"),
 		Inline: true,
 	})
+	if !inc.LastEventAt.IsZero() && !inc.LastEventAt.Equal(inc.StartedAt) && !inc.LastEventAt.Equal(inc.ResolvedAt) {
+		fields = append(fields, discordEmbedField{
+			Name:   "Latest event",
+			Value:  inc.LastEventAt.In(loc).Format("2006-01-02 15:04:05 MST"),
+			Inline: true,
+		})
+	}
 	if !inc.ResolvedAt.IsZero() {
 		fields = append(fields,
 			discordEmbedField{
