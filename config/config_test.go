@@ -28,6 +28,8 @@ func TestLoadDefaultsAndEnvironmentOverrides(t *testing.T) {
 	t.Setenv("PAMAWAS_REPORTER_DATABASE_URL", "postgres://example/test")
 	t.Setenv("PAMAWAS_REPORTER_PORT", "9090")
 	t.Setenv("PAMAWAS_SERVICE_TOKEN", "test-service-token")
+	t.Setenv("AVAILABILITY_SAMPLE_INTERVAL", "")
+	t.Setenv("PAMAWAS_REPORTER_AVAILABILITY_SAMPLE_INTERVAL", "30s")
 
 	cfg := Load()
 	if cfg.DatabaseURL != "postgres://example/test" || cfg.Port != "9090" {
@@ -35,6 +37,13 @@ func TestLoadDefaultsAndEnvironmentOverrides(t *testing.T) {
 	}
 	if cfg.LogLevel != "info" || cfg.Environment != "development" || cfg.EmailSMTPPort != 587 {
 		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+	if cfg.AvailabilitySampleInterval != 30*time.Second {
+		t.Fatalf("namespaced availability interval = %s, want 30s", cfg.AvailabilitySampleInterval)
+	}
+	t.Setenv("AVAILABILITY_SAMPLE_INTERVAL", "1m")
+	if got := Load().AvailabilitySampleInterval; got != time.Minute {
+		t.Fatalf("availability interval with both aliases = %s, want 1m", got)
 	}
 }
 
