@@ -573,12 +573,13 @@ func (r *Reporter) generateReportContent(
 		}
 	}
 
-	// Incident details, divided into unresolved and solved sections
-	if r.config.ReportTemplate == "v2" {
-		writeIncidentDetailsV2(&sb, unresolved, solved, incidentEvidence, inclusionReasons, report.Timezone)
-	} else {
-		writeIncidentDetails(&sb, unresolved, solved, incidentEvidence, inclusionReasons)
-	}
+	writeIncidentDetails(&sb, report, unresolved, solved, func(incidents []models.Incident) {
+		if r.config.ReportTemplate == "v2" {
+			writeIncidentCardListV2(&sb, incidents, incidentEvidence, inclusionReasons, report.Timezone)
+		} else {
+			writeIncidentDetailsList(&sb, incidents, incidentEvidence, inclusionReasons, report.Timezone)
+		}
+	})
 
 	fmt.Fprintf(&sb, "---\nTemplate: %s | Generated: %s\n", report.TemplateVersion, report.GeneratedAt.In(loadLocation(report.Timezone)).Format("2006-01-02 15:04:05 MST"))
 
@@ -612,8 +613,22 @@ func countIncidentStatuses(incidents []models.Incident) (needsAttention, resolve
 	return needsAttention, resolved
 }
 
-// writeIncidentDetails writes a formatted block for each incident including its evidence findings.
-func writeIncidentDetails(sb *strings.Builder, unresolved, resolved []models.Incident, incidentEvidence map[string][]models.Evidence, inclusionReasons map[string]string) {
+func splitRecoveriesAtPeriodEnd(report models.Report, recovered []models.Incident) (within, after []models.Incident) {
+	if report.ReportType != "daily" || report.PeriodEnd.IsZero() {
+		return recovered, nil
+	}
+	for _, inc := range recovered {
+		if !inc.ResolvedAt.Before(report.PeriodEnd) {
+			after = append(after, inc)
+		} else {
+			within = append(within, inc)
+		}
+	}
+	return within, after
+}
+
+// writeIncidentDetails writes one section for each nonempty group of incidents.
+func writeIncidentDetails(sb *strings.Builder, report models.Report, unresolved, resolved []models.Incident, render func([]models.Incident)) {
 	if len(unresolved) == 0 && len(resolved) == 0 {
 		sb.WriteString("No incidents detected.\n\n")
 		return
@@ -621,26 +636,35 @@ func writeIncidentDetails(sb *strings.Builder, unresolved, resolved []models.Inc
 
 	if len(unresolved) > 0 {
 		sb.WriteString("## Unresolved (needs attention)\n")
-		writeIncidentDetailsList(sb, unresolved, incidentEvidence, inclusionReasons)
+		render(unresolved)
 	}
 
+	resolved, after := splitRecoveriesAtPeriodEnd(report, resolved)
 	if len(resolved) > 0 {
-		sb.WriteString("## Solved (resolved during period)\n")
-		writeIncidentDetailsList(sb, resolved, incidentEvidence, inclusionReasons)
+		if report.ReportType == "daily" {
+			sb.WriteString("## Solved (resolved during period)\n")
+		} else {
+			sb.WriteString("## Solved\n")
+		}
+		render(resolved)
+	}
+	if len(after) > 0 {
+		sb.WriteString("## Recovered after the reporting period\n")
+		render(after)
 	}
 
 	sb.WriteString("\n")
 }
 
 // writeIncidentDetailsList renders a flat list of incidents (v1 template).
-func writeIncidentDetailsList(sb *strings.Builder, incidents []models.Incident, incidentEvidence map[string][]models.Evidence, inclusionReasons map[string]string) {
+func writeIncidentDetailsList(sb *strings.Builder, incidents []models.Incident, incidentEvidence map[string][]models.Evidence, inclusionReasons map[string]string, timezone string) {
 	for _, inc := range incidents {
 		reasonLabel := inclusionReasonLabel(inclusionReasons[inc.ID])
 		fmt.Fprintf(sb, "📋 Incident: %s (%s)%s\n", inc.Title, inc.Status, reasonLabel)
 		fmt.Fprintf(sb, "   ID: %s | Severity: %s | Affected: %s\n", inc.ID[:min(8, len(inc.ID))], inc.Severity, affectedLabel(inc))
 		fmt.Fprintf(sb, "   Started: %s\n", inc.StartedAt.Format("2006-01-02 15:04:05"))
 		if !inc.ResolvedAt.IsZero() {
-			fmt.Fprintf(sb, "   Resolved: %s\n", inc.ResolvedAt.Format("2006-01-02 15:04:05"))
+			fmt.Fprintf(sb, "   Resolved: %s\n", inc.ResolvedAt.In(loadLocation(timezone)).Format("2006-01-02 15:04:05 MST"))
 		}
 
 		writeEvidence(sb, incidentEvidence[inc.ID])
@@ -861,26 +885,6 @@ func loadLocation(timezone string) *time.Location {
 	return loc
 }
 
-// writeIncidentDetailsV2 renders incident details as Uptime Kuma-style cards with status chips, key metrics, and investigation findings.
-func writeIncidentDetailsV2(sb *strings.Builder, unresolved, resolved []models.Incident, incidentEvidence map[string][]models.Evidence, inclusionReasons map[string]string, timezone string) {
-	if len(unresolved) == 0 && len(resolved) == 0 {
-		sb.WriteString("No incidents detected.\n\n")
-		return
-	}
-
-	if len(unresolved) > 0 {
-		sb.WriteString("## Unresolved (needs attention)\n")
-		writeIncidentCardListV2(sb, unresolved, incidentEvidence, inclusionReasons, timezone)
-	}
-
-	if len(resolved) > 0 {
-		sb.WriteString("## Solved (resolved during period)\n")
-		writeIncidentCardListV2(sb, resolved, incidentEvidence, inclusionReasons, timezone)
-	}
-
-	sb.WriteString("\n")
-}
-
 // writeIncidentCardListV2 renders a list of incidents as cards (v2 template).
 func writeIncidentCardListV2(sb *strings.Builder, incidents []models.Incident, incidentEvidence map[string][]models.Evidence, inclusionReasons map[string]string, timezone string) {
 	for _, inc := range incidents {
@@ -907,7 +911,7 @@ func writeIncidentCardV2(sb *strings.Builder, inc models.Incident, evList []mode
 	var resolvedStr string
 	if !inc.ResolvedAt.IsZero() {
 		resolvedLocal := inc.ResolvedAt.In(loadLocation(timezone))
-		resolvedStr = resolvedLocal.Format("2006-01-02 15:04:05")
+		resolvedStr = resolvedLocal.Format("2006-01-02 15:04:05 MST")
 	}
 
 	envLine := inc.Environment

@@ -165,6 +165,7 @@ func (r *Reporter) renderDiscordMessage(report models.Report, incidents []models
 // recreate the wall of text.
 func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []models.Incident, evidence map[string][]models.Evidence, availability float64) discordEmbed {
 	open, recovered := splitByStatus(incidents)
+	recovered, after := splitRecoveriesAtPeriodEnd(report, recovered)
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s\n%s\n", escapeDiscordMarkdown(r.availabilityLine(availability)), escapeDiscordMarkdown(deterministicDailySummary(incidents)))
@@ -175,6 +176,7 @@ func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []model
 	// not twelve identical lines.
 	//
 	digestOpenSection(&sb, open, evidence)
+	digestLateRecoveries(&sb, after, loadLocation(report.Timezone))
 	digestRecoveredSection(&sb, recovered)
 
 	if len(incidents) == 0 {
@@ -193,6 +195,22 @@ func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []model
 		Color:       color,
 		Footer:      reportFooter(report),
 		Timestamp:   report.GeneratedAt.UTC().Format(time.RFC3339),
+	}
+}
+
+func digestLateRecoveries(sb *strings.Builder, incidents []models.Incident, loc *time.Location) {
+	if len(incidents) == 0 {
+		return
+	}
+	sb.WriteString("\n**✅ Recovered after the reporting period**\n")
+	for i, inc := range incidents {
+		if sb.Len() > discordMaxDescription-200 {
+			fmt.Fprintf(sb, "• _… and %d more incidents_\n", len(incidents)-i)
+			return
+		}
+		fmt.Fprintf(sb, "• %s **%s** · %s · %s\n", severityColor(inc.Severity),
+			escapeDiscordMarkdown(inc.Title), escapeDiscordMarkdown(affectedLabel(inc)),
+			inc.ResolvedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
 	}
 }
 
@@ -565,10 +583,10 @@ func (r *Reporter) incidentHeadline(inc models.Incident, report models.Report, e
 		if conflict {
 			state = fmt.Sprintf("⚠️ Incident state may be stale after %s; current telemetry reports recovery",
 				formatElapsed(report.GeneratedAt.Sub(inc.StartedAt)))
+		} else if checked := observedAlertState(evList); checked != "" {
+			state = fmt.Sprintf("%s %s", statusColor(inc.Status), checked)
 		} else {
-			// "Still down" already carries the status, so the status word itself
-			// would read "Still down, open open". The badge keeps the colour cue.
-			state = fmt.Sprintf("%s Still down for %s",
+			state = fmt.Sprintf("%s Incident open for %s",
 				statusColor(inc.Status), formatElapsed(report.GeneratedAt.Sub(inc.StartedAt)))
 		}
 	} else {
@@ -577,6 +595,24 @@ func (r *Reporter) incidentHeadline(inc models.Incident, report models.Report, e
 	}
 
 	return strings.Join(parts, " ") + "\n" + state + "\n"
+}
+
+func observedAlertState(evidence []models.Evidence) string {
+	const prefix = "The authoritative alert source reports the exact condition instance as "
+	for _, ev := range evidence {
+		if ev.Type != "fact" || ev.Source != "alert" || !strings.HasPrefix(ev.SourceDetail, "condition evaluator=") {
+			continue
+		}
+		checked, ok := strings.CutPrefix(ev.Content, prefix)
+		if !ok {
+			continue
+		}
+		state, at, ok := strings.Cut(strings.TrimSuffix(checked, "."), " at ")
+		if ok && at != "" && (state == "firing" || state == "pending" || state == "normal") {
+			return fmt.Sprintf("Alert %s when checked at %s", state, escapeDiscordMarkdown(at))
+		}
+	}
+	return ""
 }
 
 // formatElapsed renders a duration the way an on-call reader says it: "4m12s",

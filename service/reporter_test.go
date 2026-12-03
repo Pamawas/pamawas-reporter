@@ -345,11 +345,11 @@ func TestIncidentSectionsDoNotRenderEmptyHeadings(t *testing.T) {
 		ID: "inc_1", Title: "CPU", Status: "resolved", Severity: "warning",
 		StartedAt: time.Now().Add(-time.Minute), ResolvedAt: time.Now(),
 	}}
-	var sb strings.Builder
-	writeIncidentDetails(&sb, nil, resolved, nil, nil)
+	r := &Reporter{config: ReporterConfig{ReportTemplate: "v1"}}
+	content := r.generateReportContent(models.Report{ReportType: "high_severity", Timezone: "UTC"}, resolved, nil, nil, -1)
 
-	require.NotContains(t, sb.String(), "Unresolved")
-	require.Contains(t, sb.String(), "Solved")
+	require.NotContains(t, content, "Unresolved")
+	require.Contains(t, content, "Solved")
 }
 
 func TestPlainIncidentCardUsesSeverityBadgeWithoutHardcodedRed(t *testing.T) {
@@ -444,4 +444,40 @@ func TestDailyReportAndDiscordUseSameSnapshotOnRedelivery(t *testing.T) {
 	require.Len(t, posted, 2)
 	require.JSONEq(t, string(<-posted), string(<-posted))
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestDailyDigestShowsRecoveriesAfterTheReportingPeriod(t *testing.T) {
+	loc := loadLocation("Asia/Jakarta")
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, loc)
+	end := start.Add(24 * time.Hour)
+	report := models.Report{
+		ID: "4f92b03d", ReportType: "daily", Timezone: "Asia/Jakarta",
+		PeriodStart: start, PeriodEnd: end, GeneratedAt: end.Add(7 * time.Hour),
+	}
+	incidents := []models.Incident{
+		{ID: "inside", Title: "Service latency", Status: "resolved", StartedAt: start,
+			ResolvedAt: end.Add(-time.Minute)},
+		{ID: "boundary", Title: "Recovered at midnight", Status: "resolved", StartedAt: start,
+			ResolvedAt: end},
+		{ID: "inc_586c425b", Title: "Ceph OSD High Latency", Status: "resolved", StartedAt: end.Add(-45 * time.Minute),
+			ResolvedAt: end.Add(time.Hour)},
+	}
+	for _, template := range []string{"v1", "v2"} {
+		t.Run(template, func(t *testing.T) {
+			r := &Reporter{config: ReporterConfig{ReportTemplate: template}}
+			content := r.generateReportContent(report, incidents, nil, nil, -1)
+			discord := r.renderDiscordMessage(report, incidents, nil, nil, -1).Embeds[0].Description
+			for _, body := range []string{content, discord} {
+				require.Contains(t, body, "0 remain open or under investigation and 3 resolved")
+				_, after, found := strings.Cut(body, "Recovered after the reporting period")
+				require.True(t, found)
+				require.Contains(t, after, "Ceph OSD High Latency")
+				require.Contains(t, after, "2026-12-02 01:00:00 WIB")
+				require.Contains(t, after, "Recovered at midnight")
+			}
+			inPeriod, after, _ := strings.Cut(content, "Recovered after the reporting period")
+			require.Contains(t, inPeriod, "Service latency")
+			require.NotContains(t, after, "Service latency")
+		})
+	}
 }

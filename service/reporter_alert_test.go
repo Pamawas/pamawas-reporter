@@ -812,9 +812,9 @@ func TestSingleIncidentCardLeadsWithWhatIsDown(t *testing.T) {
 	if !strings.Contains(strings.ToUpper(lines[0]), "CRITICAL") {
 		t.Errorf("first line must state severity, got %q", lines[0])
 	}
-	// Second line: still down, and for how long.
-	if !strings.Contains(lines[1], "Still down") || !strings.Contains(lines[1], "52m") {
-		t.Errorf("second line must state that it is still down and for how long, got %q", lines[1])
+	// Second line: current incident status and elapsed time.
+	if !strings.Contains(lines[1], "Incident open") || !strings.Contains(lines[1], "52m") {
+		t.Errorf("second line must state that the incident is open and for how long, got %q", lines[1])
 	}
 	// Findings follow.
 	headlineIdx := strings.Index(card.Description, "Monitoring Target Down")
@@ -839,6 +839,35 @@ func TestSingleIncidentCardLeadsWithWhatIsDown(t *testing.T) {
 	}
 }
 
+func TestIncidentCardReportsObservedAlertStateAndInvestigationLimit(t *testing.T) {
+	loc := loadLocation("Asia/Jakarta")
+	at := time.Date(2026, 12, 2, 12, 15, 20, 0, loc)
+	inc := models.Incident{
+		ID: "inc_4cbc65e6", Title: "Ceph OSD High Latency", Target: "osd.0",
+		Status: "open", Severity: "warning", StartedAt: at,
+	}
+	report := models.Report{ReportType: "high_severity", Timezone: "Asia/Jakarta", GeneratedAt: at.Add(2 * time.Minute)}
+	evidence := []models.Evidence{
+		{Type: "fact", Source: "alert", SourceDetail: "alert events: firing",
+			Content: "Alert payload reported Ceph OSD High Latency at 400.45 ms when firing at 12:15:20 WIB."},
+		{Type: "fact", Source: "alert", SourceDetail: "condition evaluator=alerts/managed_rule",
+			Content: "The authoritative alert source reports the exact condition instance as firing at 2026-12-02 12:16:58 WIB."},
+		{Type: "unknown", Source: "system", SourceDetail: "llm_provider_unavailable",
+			Content: "Investigation limited. Model provider unavailable."},
+	}
+	r := &Reporter{config: ReporterConfig{ReportTemplate: "v2"}}
+	card := r.buildSingleIncidentEmbed(report, inc, evidence, "high_severity_immediate")
+	text := r.generateReportContent(report, []models.Incident{inc}, map[string][]models.Evidence{inc.ID: evidence}, nil, -1)
+	for _, body := range []string{text, card.Description} {
+		if !strings.Contains(body, "400.45 ms") || !strings.Contains(body, "Investigation limited. Model provider unavailable.") {
+			t.Fatalf("missing source observation or provider outcome in %q", body)
+		}
+	}
+	if !strings.Contains(card.Description, "Alert firing when checked at 2026-12-02 12:16:58 WIB") {
+		t.Fatalf("missing the source-checked status in %q", card.Description)
+	}
+}
+
 func TestIncidentStateConflictDoesNotClaimStillDown(t *testing.T) {
 	now := time.Now()
 	inc := models.Incident{
@@ -858,7 +887,7 @@ func TestIncidentStateConflictDoesNotClaimStillDown(t *testing.T) {
 		"newly_started",
 	)
 
-	if strings.Contains(card.Description, "Still down") {
+	if strings.Contains(card.Description, "Incident open") {
 		t.Fatalf("conflicting current telemetry must not be rendered as still down:\n%s", card.Description)
 	}
 	if !strings.Contains(card.Description, "Incident state may be stale") {
