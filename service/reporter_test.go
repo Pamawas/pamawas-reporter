@@ -147,9 +147,10 @@ func TestLoadIncidentFindingsReturnsCauseAndActions(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "title", "status", "started_at", "last_event_at", "resolved_at",
 			"severity", "environment", "affected_services", "correlation_policy",
-			"correlation_version", "created_at", "updated_at",
+			"correlation_version", "alert_summary", "alert_description", "alert_value",
+			"alert_source_url", "alert_silence_url", "alert_labels", "created_at", "updated_at",
 		}).AddRow("inc_1", "Monitoring Target Down", "open", started, started, nil,
-			"critical", "production", "{last-labs}", "pamawas-correlation-v1", 1, started, started))
+			"critical", "production", "{last-labs}", "pamawas-correlation-v1", 1, "", "", "", "", "", nil, started, started))
 
 	mock.ExpectQuery("SELECT id, status, started_at, completed_at FROM investigation_runs").
 		WithArgs("inc_1").
@@ -205,9 +206,10 @@ func TestLoadIncidentFindingsSurvivesAMissingInvestigation(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "title", "status", "started_at", "last_event_at", "resolved_at",
 			"severity", "environment", "affected_services", "correlation_policy",
-			"correlation_version", "created_at", "updated_at",
+			"correlation_version", "alert_summary", "alert_description", "alert_value",
+			"alert_source_url", "alert_silence_url", "alert_labels", "created_at", "updated_at",
 		}).AddRow("inc_2", "CPU", "open", started, started, nil,
-			"warning", "production", "{kube-2}", "pamawas-correlation-v1", 1, started, started))
+			"warning", "production", "{kube-2}", "pamawas-correlation-v1", 1, "", "", "", "", "", nil, started, started))
 
 	mock.ExpectQuery("FROM investigation_runs").
 		WithArgs("inc_2").

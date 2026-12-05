@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -471,6 +472,12 @@ func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Inc
 	// fields alone always appear below the findings.
 	sb.WriteString(r.incidentHeadline(inc, report, evList))
 
+	// Preserve the rule's own account before the investigator's synthesis. It
+	// is what the alert actually reported, and it is available immediately.
+	if context := incidentAlertContextBlock(inc); context != "" {
+		sb.WriteString("\n" + context + "\n")
+	}
+
 	if len(supporting) > 0 {
 		observation := supporting[0]
 		fmt.Fprintf(&sb, "\n**Observation**\n%s%s\n", clipSentence(observation.Content, cardEvidenceLimit), evidenceSourceSuffix(observation))
@@ -760,6 +767,52 @@ func reportFooter(report models.Report) *discordEmbedFooter {
 	}
 }
 
+// incidentAlertContextBlock renders the source alert's annotations for a
+// report card. The report's findings explain the cause; this block preserves
+// what the rule itself reported, which is the only context available when the
+// investigation is incomplete or still running.
+func incidentAlertContextBlock(inc models.Incident) string {
+	var sb strings.Builder
+	if summary := strings.TrimSpace(inc.AlertSummary); summary != "" {
+		sb.WriteString("**" + escapeDiscordMarkdown(summary) + "**")
+	}
+	if description := strings.TrimSpace(inc.AlertDescription); description != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(escapeDiscordMarkdown(description))
+	}
+	if value := strings.TrimSpace(inc.AlertValue); value != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString("**Value:** " + escapeDiscordMarkdown(value))
+	}
+	subject := alertSubject{Target: inc.Target, Labels: inc.AlertLabels}
+	if labels := subject.contextLabelLine(); labels != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(labels)
+	}
+	if links := subject.linksLineFor(inc.AlertSourceURL, inc.AlertSilenceURL); links != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(links)
+	}
+	return sb.String()
+}
+
+// linksLineFor is linksLine with explicit URLs, for models that are not an
+// alertSubject (report incidents).
+func (s alertSubject) linksLineFor(sourceURL, silenceURL string) string {
+	copy := s
+	copy.SourceURL = sourceURL
+	copy.SilenceURL = silenceURL
+	return copy.linksLine()
+}
+
 // buildIncidentEmbed renders one incident as a bordered card: colored left bar,
 // status in the title, bold metadata fields, and the investigation findings.
 // A nil evList leaves the description empty, so the caller can put its own
@@ -824,10 +877,15 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 
 	// Findings go in the description: it allows 4096 chars, where a field
 	// value stops at 1024. Findings are the substance of the report, so they
-	// must not be truncated to a single field.
-	description := ""
+	// must not be truncated to a single field. The source alert's own summary
+	// and description lead, so the card says what was observed even when the
+	// investigation produced nothing.
+	description := incidentAlertContextBlock(inc)
 	if evList != nil {
-		description = formatFindingsForEmbed(evList, discordMaxDescription)
+		if description != "" {
+			description += "\n\n"
+		}
+		description += formatFindingsForEmbed(evList, discordMaxDescription)
 	}
 
 	for i := range fields {
@@ -840,7 +898,7 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 
 	return discordEmbed{
 		Title:       truncateRunes(title, discordMaxTitle),
-		Description: description,
+		Description: truncateRunes(description, discordMaxDescription),
 		Color:       incidentColor(inc),
 		Fields:      fields,
 		Footer:      reportFooter(report),
@@ -1015,6 +1073,17 @@ type alertSubject struct {
 	Target      string
 	Job         string
 	StartedAt   time.Time
+	// Summary, Description and AlertValue are the source alert's annotations:
+	// what the rule observed. They are what makes a card actionable when the
+	// alert name alone says only which condition fired.
+	Summary     string
+	Description string
+	AlertValue  string
+	SourceURL   string
+	SilenceURL  string
+	// Labels are the source labels around the subject, already stripped of
+	// routing/identity plumbing by ingest.
+	Labels map[string]string
 	// AlertKey is the dedup key backing the one-shot claim. It is the only
 	// stable identifier available at alert time, so it links the firing page,
 	// the resolved page, and the follow-up report.
@@ -1053,6 +1122,9 @@ func (s alertSubject) fields() []discordEmbedField {
 	if s.Services != "" && s.Services != s.Target {
 		fields = append(fields, discordEmbedField{Name: "Services", Value: escapeDiscordMarkdown(s.Services), Inline: true})
 	}
+	if s.AlertValue != "" {
+		fields = append(fields, discordEmbedField{Name: "Value", Value: escapeDiscordMarkdown(s.AlertValue), Inline: true})
+	}
 	if !s.StartedAt.IsZero() {
 		fields = append(fields, discordEmbedField{
 			Name:   "Started",
@@ -1060,7 +1132,161 @@ func (s alertSubject) fields() []discordEmbedField {
 			Inline: true,
 		})
 	}
+	if labels := s.contextLabelLine(); labels != "" {
+		fields = append(fields, discordEmbedField{Name: "Context", Value: labels, Inline: false})
+	}
+	if links := s.linksLine(); links != "" {
+		fields = append(fields, discordEmbedField{Name: "Links", Value: links, Inline: false})
+	}
 	return fields
+}
+
+// how many source labels an alert card shows. The full label set is in the
+// stored event; the card needs the context that identifies the workload, not
+// every routing label.
+const alertLabelDisplayLimit = 12
+
+// alertLabelOrder puts the labels a reader scans for first. The rest follow
+// alphabetically, so a label nobody anticipated still appears.
+var alertLabelOrder = []string{
+	"domain", "component", "owner", "cluster",
+	"namespace", "pod", "node", "device", "database",
+	"team", "region", "zone",
+}
+
+// contextLabelLine renders the alert's subject labels as one compact line.
+//
+// Values already shown as Target/Job are omitted: `instance=postgres-0` beside
+// "Target: postgres-0" is width without information. Alert plumbing
+// (`actionable=true`, `grafana_folder`) is dropped at ingest.
+func (s alertSubject) contextLabelLine() string {
+	keys := s.contextLabelKeys()
+	if len(keys) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, escapeDiscordMarkdown(key)+"="+escapeDiscordMarkdown(strings.TrimSpace(s.Labels[key])))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// plainContextLabelLine is the text-channel form: no Discord escaping, because
+// Telegram and email render the backslashes literally.
+func (s alertSubject) plainContextLabelLine() string {
+	keys := s.contextLabelKeys()
+	if len(keys) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		parts = append(parts, key+"="+strings.TrimSpace(s.Labels[key]))
+	}
+	return strings.Join(parts, " · ")
+}
+
+// alertMetaLabels describe the alert or its routing, not the thing it is
+// about. They are dropped from the context line: `actionable=true` and
+// `grafana_folder=Storage` do not help anyone triage.
+var alertMetaLabels = map[string]struct{}{
+	"alertname": {}, "rulename": {}, "rule_uid": {}, "ruleuid": {},
+	"grafana_folder": {}, "send_to_pamawas": {}, "severity": {},
+	"__name__": {}, "__alert_rule_uid__": {}, "__alert_rule_namespace_uid__": {},
+	"fingerprint": {}, "grafana_fingerprint": {}, "orgid": {}, "receiver": {},
+	"state": {}, "status": {}, "datasource": {}, "datasource_uid": {},
+	"actionable": {}, "dashboard": {}, "panel": {}, "contactpoint": {},
+	"group": {}, "version": {},
+}
+
+// contextLabelKeys orders the labels a reader scans for first, then adds the
+// rest alphabetically so an unanticipated label still appears. Values already
+// shown as Target/Job are omitted.
+func (s alertSubject) contextLabelKeys() []string {
+	if len(s.Labels) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(s.Labels))
+	seen := make(map[string]struct{}, len(s.Labels))
+	add := func(key string) {
+		if _, meta := alertMetaLabels[key]; meta {
+			return
+		}
+		value := strings.TrimSpace(s.Labels[key])
+		if value == "" || value == s.Target || value == s.Job {
+			return
+		}
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	for _, key := range alertLabelOrder {
+		add(key)
+	}
+	rest := make([]string, 0, len(s.Labels))
+	for key := range s.Labels {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		rest = append(rest, key)
+	}
+	sort.Strings(rest)
+	for _, key := range rest {
+		add(key)
+	}
+	if len(keys) > alertLabelDisplayLimit {
+		keys = keys[:alertLabelDisplayLimit]
+	}
+	return keys
+}
+
+// linksLine renders the source and silence links when the source supplied
+// them. Both are actions, not decoration: one opens the rule, the other stops
+// the noise.
+func (s alertSubject) linksLine() string {
+	var parts []string
+	if link := safeLink(s.SourceURL); link != "" {
+		parts = append(parts, "[Open alert source]("+link+")")
+	}
+	if link := safeLink(s.SilenceURL); link != "" {
+		parts = append(parts, "[Silence]("+link+")")
+	}
+	return strings.Join(parts, " · ")
+}
+
+// safeLink admits only absolute http(s) URLs. Annotation-derived links are
+// untrusted input; an embedded `)` or control character must not break out of
+// Discord's link syntax.
+func safeLink(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return ""
+	}
+	// Parentheses delimit Discord's link target, so percent-encode any that the
+	// URL itself carries.
+	return strings.NewReplacer("(", "%28", ")", "%29", " ", "%20").Replace(parsed.String())
+}
+
+// alertContextBlock renders the source alert's summary and description as the
+// lead of a notification. It returns "" when the source supplied neither, so
+// callers can fall back to their own explanation.
+func (s alertSubject) alertContextBlock() string {
+	var sb strings.Builder
+	if summary := strings.TrimSpace(s.Summary); summary != "" {
+		sb.WriteString("**" + escapeDiscordMarkdown(summary) + "**")
+	}
+	if description := strings.TrimSpace(s.Description); description != "" {
+		if sb.Len() > 0 {
+			sb.WriteString("\n")
+		}
+		sb.WriteString(escapeDiscordMarkdown(description))
+	}
+	return sb.String()
 }
 
 // trimAlertFields applies Discord's field limits to every field.
@@ -1122,10 +1348,14 @@ func buildAlertEmbed(subject alertSubject) discordEmbed {
 	}
 	fields = trimAlertFields(fields)
 
-	// State what the system is actually doing. The previous line promised
-	// "findings once complete", which told a paged engineer nothing they could
-	// act on and implied progress that had not started yet.
-	description := "🔍 Investigation starts automatically once the incident is correlated. Findings follow as a separate report."
+	// The source's own summary and description lead the card: they answer
+	// "what actually happened", which the alert name does not. When the source
+	// supplies neither, the card still states what the system is doing next.
+	description := subject.alertContextBlock()
+	if description != "" {
+		description += "\n\n"
+	}
+	description += "🔍 Investigation starts automatically once the incident is correlated. Findings follow as a separate report."
 	if recurrence := subject.recurrenceLine(); recurrence != "" {
 		description = recurrence + "\n\n" + description
 	}
@@ -1309,6 +1539,11 @@ func buildResolvedAlertEmbed(subject alertSubject, resolvedAt time.Time, inciden
 			description = fmt.Sprintf("Recovered after **%s**.",
 				resolvedAt.Sub(subject.StartedAt).Round(time.Second))
 		}
+	}
+	if context := subject.alertContextBlock(); context != "" {
+		// A recovery is also read against what the rule reported: "recovered
+		// after 5m" says nothing about how bad it was.
+		description = context + "\n\n" + description
 	}
 	if recurrence := subject.recurrenceLine(); recurrence != "" {
 		// On a recovery this matters as much as on the page: a condition that

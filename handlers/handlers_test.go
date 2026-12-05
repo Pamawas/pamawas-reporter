@@ -189,9 +189,10 @@ func TestIncidentFindingsHandlerServesTheRoute(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{
 			"id", "title", "status", "started_at", "last_event_at", "resolved_at",
 			"severity", "environment", "affected_services", "correlation_policy",
-			"correlation_version", "created_at", "updated_at",
+			"correlation_version", "alert_summary", "alert_description", "alert_value",
+			"alert_source_url", "alert_silence_url", "alert_labels", "created_at", "updated_at",
 		}).AddRow("inc_route", "Monitoring Target Down", "open", started, started, nil,
-			"critical", "production", "{last-labs}", "pamawas-correlation-v1", 1, started, started))
+			"critical", "production", "{last-labs}", "pamawas-correlation-v1", 1, "", "", "", "", "", nil, started, started))
 	mock.ExpectQuery("FROM investigation_runs").
 		WithArgs("inc_route").
 		WillReturnError(sql.ErrNoRows)

@@ -66,20 +66,29 @@ type ReportResponse struct {
 
 // Incident represents an incident
 type Incident struct {
-	ID                 string    `json:"id"`
-	Title              string    `json:"title"`
-	Status             string    `json:"status"`
-	StartedAt          time.Time `json:"started_at"`
-	LastEventAt        time.Time `json:"last_event_at"`
-	ResolvedAt         time.Time `json:"resolved_at,omitempty"`
-	Severity           string    `json:"severity"`
-	Environment        string    `json:"environment"`
-	Target             string    `json:"target,omitempty"`
-	AffectedServices   []string  `json:"affected_services"`
-	CorrelationPolicy  string    `json:"correlation_policy"`
-	CorrelationVersion int       `json:"correlation_version"`
-	CreatedAt          time.Time `json:"created_at"`
-	UpdatedAt          time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Title       string    `json:"title"`
+	Status      string    `json:"status"`
+	StartedAt   time.Time `json:"started_at"`
+	LastEventAt time.Time `json:"last_event_at"`
+	ResolvedAt  time.Time `json:"resolved_at,omitempty"`
+	Severity    string    `json:"severity"`
+	Environment string    `json:"environment"`
+	Target      string    `json:"target,omitempty"`
+	// AlertSummary, AlertDescription and AlertValue are the source alert's
+	// annotations, carried from the event that opened the incident. They say
+	// what the rule observed, which the incident title alone cannot.
+	AlertSummary       string            `json:"alert_summary,omitempty"`
+	AlertDescription   string            `json:"alert_description,omitempty"`
+	AlertValue         string            `json:"alert_value,omitempty"`
+	AlertSourceURL     string            `json:"alert_source_url,omitempty"`
+	AlertSilenceURL    string            `json:"alert_silence_url,omitempty"`
+	AlertLabels        map[string]string `json:"alert_labels,omitempty"`
+	AffectedServices   []string          `json:"affected_services"`
+	CorrelationPolicy  string            `json:"correlation_policy"`
+	CorrelationVersion int               `json:"correlation_version"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
 }
 
 // IncidentFindings is the on-demand view of an incident's investigation.
@@ -333,6 +342,15 @@ type AlertPayload struct {
 	Target    string `json:"target,omitempty"`
 	Job       string `json:"job,omitempty"`
 	StartedAt string `json:"started_at,omitempty"` // RFC3339
+	// Summary, Description and AlertValue are the source alert's annotations:
+	// what the rule observed, in its author's words. SourceURL points back at
+	// the rule. Labels carry the workload/domain context around the alert.
+	Summary     string            `json:"summary,omitempty"`
+	Description string            `json:"description,omitempty"`
+	AlertValue  string            `json:"alert_value,omitempty"`
+	SourceURL   string            `json:"source_url,omitempty"`
+	SilenceURL  string            `json:"silence_url,omitempty"`
+	Labels      map[string]string `json:"labels,omitempty"`
 
 	// DedupKey identifies the alerting condition across repeats (Grafana
 	// re-fires the same alert every evaluation interval). Required: it backs

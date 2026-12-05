@@ -1072,3 +1072,84 @@ func TestSendVerifyReportRejectsABadVerdict(t *testing.T) {
 		t.Fatalf("delivery attempted %d times for an invalid verdict, want 0", got)
 	}
 }
+
+// TestAlertCardCarriesSourceAlertContext is the regression test for a card
+// that only said which rule fired. The source's summary, description, value,
+// context labels and links must reach the reader, without routing noise or
+// labels already shown as Target.
+func TestAlertCardCarriesSourceAlertContext(t *testing.T) {
+	embed := buildAlertEmbed(alertSubject{
+		Title: "Kubernetes Node Not Ready", Severity: "critical", Environment: "production",
+		Target: "kube-2", Job: "kube_node",
+		Summary:     "Nodes Not Ready in kube_cluster: 1",
+		Description: "There are currently 1 nodes not in the Ready state.",
+		AlertValue:  "1 nodes",
+		SourceURL:   "https://grafana.example/alerting/grafana/node_not_ready/view?orgId=1",
+		SilenceURL:  "https://grafana.example/alerting/silence/new?matcher=node",
+		Labels: map[string]string{
+			"domain": "kubernetes", "component": "node", "owner": "platform",
+			"cluster": "kube_cluster", "instance": "kube-2", "actionable": "true",
+		},
+		StartedAt: time.Now().Add(-2 * time.Minute),
+	})
+
+	if !strings.Contains(embed.Description, "Nodes Not Ready in kube\\_cluster: 1") {
+		t.Errorf("summary missing from description: %q", embed.Description)
+	}
+	if !strings.Contains(embed.Description, "There are currently 1 nodes not in the Ready state.") {
+		t.Errorf("description missing from card: %q", embed.Description)
+	}
+
+	fields := map[string]string{}
+	for _, field := range embed.Fields {
+		fields[field.Name] = field.Value
+	}
+	if fields["Value"] != "1 nodes" {
+		t.Errorf("value field = %q", fields["Value"])
+	}
+	context := fields["Context"]
+	for _, want := range []string{"domain=kubernetes", "component=node", "owner=platform", "cluster=kube\\_cluster"} {
+		if !strings.Contains(context, want) {
+			t.Errorf("context %q missing %q", context, want)
+		}
+	}
+	for _, unwanted := range []string{"actionable", "instance="} {
+		if strings.Contains(context, unwanted) {
+			t.Errorf("context %q must not contain %q", context, unwanted)
+		}
+	}
+	links := fields["Links"]
+	if !strings.Contains(links, "[Open alert source]") || !strings.Contains(links, "[Silence]") {
+		t.Errorf("links field = %q", links)
+	}
+}
+
+// TestIncidentCardCarriesSourceAlertContext keeps the report path equally
+// informative: a report about an incident must say what the source rule
+// reported, even when the investigation has nothing to add.
+func TestIncidentCardCarriesSourceAlertContext(t *testing.T) {
+	inc := models.Incident{
+		ID: "inc_1", Title: "PostgreSQL Slow Query", Status: "open", Severity: "warning",
+		Environment: "production", Target: "postgres-0", StartedAt: time.Now().Add(-5 * time.Minute),
+		AlertSummary:     "PostgreSQL slow query on postgres-0/postgres",
+		AlertDescription: "PostgreSQL query averaged more than 1 second across at least 5 calls.",
+		AlertValue:       "1.831 seconds/query",
+		AlertSourceURL:   "https://grafana.example/alerting/grafana/slow_query/view",
+		AlertLabels:      map[string]string{"domain": "database", "component": "postgresql", "cluster": "kube_cluster"},
+	}
+
+	embed := buildIncidentEmbed(models.Report{ReportType: "high_severity", Timezone: "UTC"}, inc, nil, "newly_started")
+	for _, want := range []string{
+		"PostgreSQL slow query on postgres-0/postgres",
+		"PostgreSQL query averaged more than 1 second",
+		"1.831 seconds/query",
+		"domain=database",
+	} {
+		if !strings.Contains(embed.Description, want) {
+			t.Errorf("incident card missing %q:\n%s", want, embed.Description)
+		}
+	}
+	if !strings.Contains(embed.Description, "[Open alert source]") {
+		t.Errorf("incident card missing source link:\n%s", embed.Description)
+	}
+}

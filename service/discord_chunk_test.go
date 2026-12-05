@@ -58,8 +58,10 @@ func TestDailyReportIsOneDigestMessage(t *testing.T) {
 			"id", "title", "status", "started_at", "resolved_at",
 			"severity", "environment", "affected_services",
 			"correlation_policy", "correlation_version", "last_event_at",
+			"alert_summary", "alert_description", "alert_value",
+			"alert_source_url", "alert_silence_url", "alert_labels",
 		}).AddRow(incidentID, "Monitoring Target Down", "open", time.Now(),
-			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now()))
+			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now(), "", "", "", "", "", nil))
 
 	if err := r.sendToDiscord(context.Background(), report); err != nil {
 		t.Fatalf("sendToDiscord failed: %v", err)
@@ -139,8 +141,10 @@ func TestHighSeverityReportIsOneTriageCard(t *testing.T) {
 			"id", "title", "status", "started_at", "resolved_at",
 			"severity", "environment", "affected_services",
 			"correlation_policy", "correlation_version", "last_event_at",
+			"alert_summary", "alert_description", "alert_value",
+			"alert_source_url", "alert_silence_url", "alert_labels",
 		}).AddRow(incidentID, "Monitoring Target Down", "open", time.Now(),
-			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now()))
+			nil, "critical", "production", "{last-labs}", "service_time_window", 1, time.Now(), "", "", "", "", "", nil))
 	mock.ExpectQuery("SELECT incident_id, run_id").
 		WithArgs("test-id").
 		WillReturnRows(sqlmock.NewRows([]string{"incident_id", "run_id"}).

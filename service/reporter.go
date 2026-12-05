@@ -463,16 +463,20 @@ func (r *Reporter) LoadIncidentFindings(ctx context.Context, incidentID string) 
 	const incidentQuery = `
 		SELECT id, title, status, started_at, last_event_at, resolved_at, severity,
 		       environment, affected_services, correlation_policy, correlation_version,
+		       alert_summary, alert_description, alert_value, alert_source_url, alert_silence_url, alert_labels,
 		       created_at, updated_at
 		FROM incidents
 		WHERE id = $1
 	`
 	var inc models.Incident
 	var resolvedAt sql.NullTime
+	var alertLabels []byte
 	err := r.db.QueryRowContext(ctx, incidentQuery, incidentID).Scan(
 		&inc.ID, &inc.Title, &inc.Status, &inc.StartedAt, &inc.LastEventAt, &resolvedAt,
 		&inc.Severity, &inc.Environment, pq.Array(&inc.AffectedServices),
-		&inc.CorrelationPolicy, &inc.CorrelationVersion, &inc.CreatedAt, &inc.UpdatedAt,
+		&inc.CorrelationPolicy, &inc.CorrelationVersion,
+		&inc.AlertSummary, &inc.AlertDescription, &inc.AlertValue, &inc.AlertSourceURL, &inc.AlertSilenceURL, &alertLabels,
+		&inc.CreatedAt, &inc.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, ErrIncidentNotFound
@@ -482,6 +486,11 @@ func (r *Reporter) LoadIncidentFindings(ctx context.Context, incidentID string) 
 	}
 	if resolvedAt.Valid {
 		inc.ResolvedAt = resolvedAt.Time
+	}
+	if len(alertLabels) > 0 {
+		if err := json.Unmarshal(alertLabels, &inc.AlertLabels); err != nil {
+			return out, fmt.Errorf("decode alert labels: %w", err)
+		}
 	}
 	if len(inc.AffectedServices) == 0 {
 		inc.AffectedServices = r.lookupFallbackAffected(ctx, inc.ID)
@@ -1075,7 +1084,8 @@ func (r *Reporter) getIncidentsByIDs(ctx context.Context, incidentIDs []string) 
 	}
 
 	const query = `SELECT id, title, status, started_at, resolved_at, severity, environment,
-       affected_services, correlation_policy, correlation_version, last_event_at
+       affected_services, correlation_policy, correlation_version, last_event_at,
+       alert_summary, alert_description, alert_value, alert_source_url, alert_silence_url, alert_labels
 FROM incidents
 WHERE id = ANY($1)
 ORDER BY started_at DESC, id DESC`
@@ -1095,16 +1105,23 @@ ORDER BY started_at DESC, id DESC`
 		var inc models.Incident
 		var rawServices []byte
 		var resolvedAt sql.NullTime
+		var alertLabels []byte
 
 		if err := rows.Scan(
 			&inc.ID, &inc.Title, &inc.Status, &inc.StartedAt, &resolvedAt,
 			&inc.Severity, &inc.Environment, &rawServices,
 			&inc.CorrelationPolicy, &inc.CorrelationVersion, &inc.LastEventAt,
+			&inc.AlertSummary, &inc.AlertDescription, &inc.AlertValue, &inc.AlertSourceURL, &inc.AlertSilenceURL, &alertLabels,
 		); err != nil {
 			return nil, err
 		}
 		if resolvedAt.Valid {
 			inc.ResolvedAt = resolvedAt.Time
+		}
+		if len(alertLabels) > 0 {
+			if err := json.Unmarshal(alertLabels, &inc.AlertLabels); err != nil {
+				return nil, fmt.Errorf("decode alert labels: %w", err)
+			}
 		}
 		services, parseErr := parseAffectedServices(rawServices)
 		if parseErr != nil {
@@ -2051,6 +2068,12 @@ func alertSubjectFrom(payload models.AlertPayload) alertSubject {
 		Target:      payload.Target,
 		Job:         payload.Job,
 		StartedAt:   parseAlertTime(payload.StartedAt),
+		Summary:     payload.Summary,
+		Description: payload.Description,
+		AlertValue:  payload.AlertValue,
+		SourceURL:   payload.SourceURL,
+		SilenceURL:  payload.SilenceURL,
+		Labels:      payload.Labels,
 		AlertKey:    payload.DedupKey,
 	}
 }
@@ -2267,6 +2290,7 @@ func formatResolvedAlertMessage(subject alertSubject, resolvedAt time.Time) stri
 	var sb strings.Builder
 	sb.WriteString("✅ *Alert Resolved*\n")
 	fmt.Fprintf(&sb, "Alert: %s\n", subject.Title)
+	sb.WriteString(subject.textAlertContextLines())
 	sb.WriteString(subject.identityLines())
 	if !resolvedAt.IsZero() {
 		fmt.Fprintf(&sb, "Resolved: %s\n", resolvedAt.UTC().Format(time.RFC3339))
@@ -2283,8 +2307,36 @@ func formatAlertMessage(subject alertSubject) string {
 	var sb strings.Builder
 	sb.WriteString("🚨 *High Severity Alert*\n")
 	fmt.Fprintf(&sb, "Alert: %s\n", subject.Title)
+	sb.WriteString(subject.textAlertContextLines())
 	sb.WriteString(subject.identityLines())
 	sb.WriteString("Investigation is queued automatically; findings follow as a separate report once it completes.")
+	return sb.String()
+}
+
+// textAlertContextLines renders the source alert's own account for channels
+// that render text (Telegram, email). The values are emitted unwrapped: they
+// are already plain prose from the rule, and unlike Discord an escaped
+// underscore would reach the reader as a literal backslash.
+func (s alertSubject) textAlertContextLines() string {
+	var sb strings.Builder
+	if summary := strings.TrimSpace(s.Summary); summary != "" {
+		fmt.Fprintf(&sb, "Summary: %s\n", summary)
+	}
+	if description := strings.TrimSpace(s.Description); description != "" {
+		fmt.Fprintf(&sb, "Description: %s\n", description)
+	}
+	if value := strings.TrimSpace(s.AlertValue); value != "" {
+		fmt.Fprintf(&sb, "Value: %s\n", value)
+	}
+	if labels := s.plainContextLabelLine(); labels != "" {
+		fmt.Fprintf(&sb, "Context: %s\n", labels)
+	}
+	if source := safeLink(s.SourceURL); source != "" {
+		fmt.Fprintf(&sb, "Source: %s\n", source)
+	}
+	if silence := safeLink(s.SilenceURL); silence != "" {
+		fmt.Fprintf(&sb, "Silence: %s\n", silence)
+	}
 	return sb.String()
 }
 
