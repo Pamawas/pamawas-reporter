@@ -1088,7 +1088,7 @@ func TestAlertCardCarriesSourceAlertContext(t *testing.T) {
 		SilenceURL:  "https://grafana.example/alerting/silence/new?matcher=node",
 		Labels: map[string]string{
 			"domain": "kubernetes", "component": "node", "owner": "platform",
-			"cluster": "kube_cluster", "instance": "kube-2", "actionable": "true",
+			"cluster": "kube_cluster",
 		},
 		StartedAt: time.Now().Add(-2 * time.Minute),
 	})
@@ -1111,11 +1111,6 @@ func TestAlertCardCarriesSourceAlertContext(t *testing.T) {
 	for _, want := range []string{"domain=kubernetes", "component=node", "owner=platform", "cluster=kube\\_cluster"} {
 		if !strings.Contains(context, want) {
 			t.Errorf("context %q missing %q", context, want)
-		}
-	}
-	for _, unwanted := range []string{"actionable", "instance="} {
-		if strings.Contains(context, unwanted) {
-			t.Errorf("context %q must not contain %q", context, unwanted)
 		}
 	}
 	links := fields["Links"]
@@ -1151,5 +1146,188 @@ func TestIncidentCardCarriesSourceAlertContext(t *testing.T) {
 	}
 	if !strings.Contains(embed.Description, "[Open alert source]") {
 		t.Errorf("incident card missing source link:\n%s", embed.Description)
+	}
+}
+
+// TestAlertContextClassifiesLabelsByShape is the general rule, not a
+// per-alert exception. `instance`/`job`/`app_*` are the subject on a node or
+// scrape-target alert, but the exporter's identity on a pod or database
+// alert. The discriminator is whether a more specific subject label is
+// present, so every alert shape in the fleet follows one rule.
+func TestAlertContextClassifiesLabelsByShape(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject alertSubject
+		want    []string
+		reject  []string
+	}{
+		{
+			name: "node alert keeps the scrape job",
+			subject: alertSubject{
+				Target: "kube-2",
+				Labels: map[string]string{
+					"domain": "infrastructure", "component": "linux-node", "owner": "platform",
+					"cluster": "kube_cluster", "instance": "kube-2", "job": "kube_node",
+					"actionable": "true",
+				},
+			},
+			want:   []string{"job=kube\\_node", "domain=infrastructure", "component=linux-node"},
+			reject: []string{"instance=", "actionable"},
+		},
+		{
+			name: "pod alert drops the exporter identity",
+			subject: alertSubject{
+				Target: "services/ecoguardian-544df9bcf9-rnsn4/ecoguardian",
+				Job:    "kube_state_metrics",
+				Labels: map[string]string{
+					"pod": "ecoguardian-544df9bcf9-rnsn4", "container": "ecoguardian",
+					"namespace": "services", "node": "kube-1", "reason": "OOMKilled",
+					"instance": "10.41.79.188:8080", "job": "kube_state_metrics",
+					"app_kubernetes_io_name": "kube-state-metrics",
+					"domain":                 "kubernetes", "component": "workload", "owner": "platform",
+					"cluster": "kube_cluster", "actionable": "true",
+				},
+			},
+			want:   []string{"reason=OOMKilled", "pod=ecoguardian-544df9bcf9-rnsn4", "namespace=services", "node=kube-1"},
+			reject: []string{"kube_state_metrics", "10.41.79.188", "kube-state-metrics", "actionable"},
+		},
+		{
+			name: "database alert drops the postgres exporter",
+			subject: alertSubject{
+				Target: "postgres-0",
+				Labels: map[string]string{
+					"datname": "postgres", "user": "postgres", "queryid": "-123",
+					"namespace": "db", "node": "kube-1", "instance": "postgres-0", "job": "postgres",
+					"domain": "database", "component": "postgresql", "owner": "platform",
+					"cluster": "kube_cluster",
+				},
+			},
+			want:   []string{"datname=postgres", "queryid=-123", "namespace=db", "node=kube-1"},
+			reject: []string{"job=", "instance="},
+		},
+		{
+			name: "scrape-target alert keeps the workload, drops the scrape job",
+			subject: alertSubject{
+				Target: "10.0.0.5:9100",
+				Labels: map[string]string{
+					"instance": "10.0.0.5:9100", "job": "node_exporter",
+					"namespace": "monitoring", "pod": "node-exporter-x", "node": "kube-1",
+					"domain": "infrastructure", "component": "node-exporter", "owner": "platform",
+					"cluster": "kube_cluster",
+				},
+			},
+			want:   []string{"pod=node-exporter-x", "namespace=monitoring", "node=kube-1"},
+			reject: []string{"node_exporter", "10.0.0.5"},
+		},
+		{
+			name: "ceph alert drops the duplicate daemon label",
+			subject: alertSubject{
+				Target: "osd.0",
+				Labels: map[string]string{
+					"ceph_daemon": "osd.0", "cluster": "ceph_cluster",
+					"domain": "storage", "component": "ceph", "owner": "platform",
+				},
+			},
+			want:   []string{"domain=storage", "component=ceph"},
+			reject: []string{"osd.0"},
+		},
+		{
+			name: "datasource error drops query plumbing",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"datasource_uid": "grafana-uid", "ref_id": "A",
+					"domain": "observability", "component": "grafana", "owner": "platform",
+					"alertname": "DatasourceError", "actionable": "true",
+				},
+			},
+			want:   []string{"domain=observability", "component=grafana"},
+			reject: []string{"grafana-uid", "ref_id", "alertname", "actionable"},
+		},
+		{
+			name: "mysql alert keeps the replica's master, drops the exporter",
+			subject: alertSubject{
+				Target: "mariadb-0",
+				Labels: map[string]string{
+					"instance": "mariadb-0", "job": "mysqld_exporter", "master_host": "db-master",
+					"platform": "kubernetes", "cluster": "kube_cluster",
+					"domain": "database", "component": "mysql", "owner": "platform",
+				},
+			},
+			want:   []string{"db-master", "platform=kubernetes"},
+			reject: []string{"mysqld_exporter", "instance="},
+		},
+		{
+			name: "proxmox host keeps its id",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"id": "node1", "cluster": "proxmox",
+					"domain": "infrastructure", "component": "proxmox", "owner": "platform",
+				},
+			},
+			want: []string{"id=node1", "cluster=proxmox"},
+		},
+		{
+			name: "certificate alert drops the kube-state-metrics identity",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"name": "my-cert", "namespace": "services",
+					"instance": "10.41.79.188:8080", "job": "kube_state_metrics",
+					"app_kubernetes_io_name": "kube-state-metrics",
+					"domain":                 "kubernetes", "component": "certificates", "owner": "platform",
+					"cluster": "kube_cluster",
+				},
+			},
+			want:   []string{"name=my-cert", "namespace=services"},
+			reject: []string{"kube_state_metrics", "10.41.79.188", "kube-state-metrics"},
+		},
+		{
+			name: "mikrotik alert keeps the device, drops the exporter",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"routerboard_name": "hq-router", "instance": "192.168.1.1", "job": "mikrotik",
+					"domain": "network", "component": "mikrotik", "owner": "platform",
+				},
+			},
+			want:   []string{"routerboard\\_name=hq-router"},
+			reject: []string{"192.168.1.1", "job=mikrotik"},
+		},
+		{
+			name: "ubiquiti alert keeps the station, drops the exporter",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"ubntStaName": "ap-1", "ubntStaMac": "aa:bb:cc:dd:ee:ff",
+					"instance": "10.0.0.2", "job": "unifi",
+					"domain": "network", "component": "ubiquiti", "owner": "platform",
+				},
+			},
+			want:   []string{"ubntStaName=ap-1", "ubntStaMac=aa:bb:cc:dd:ee:ff"},
+			reject: []string{"10.0.0.2", "job=unifi"},
+		},
+		{
+			name: "ceph pool alert keeps the pool id",
+			subject: alertSubject{
+				Labels: map[string]string{
+					"pool_id": "3", "cluster": "ceph_cluster",
+					"domain": "storage", "component": "ceph", "owner": "platform",
+				},
+			},
+			want: []string{"pool\\_id=3", "domain=storage"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			line := tc.subject.contextLabelLine()
+			for _, want := range tc.want {
+				if !strings.Contains(line, want) {
+					t.Errorf("context %q missing %q", line, want)
+				}
+			}
+			for _, reject := range tc.reject {
+				if strings.Contains(line, reject) {
+					t.Errorf("context %q must not contain %q", line, reject)
+				}
+			}
+		})
 	}
 }

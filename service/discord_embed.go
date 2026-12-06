@@ -1103,6 +1103,11 @@ type alertSubject struct {
 // "Services" left those alerts reading "Services: grafana" — the sender, not
 // the subject — which is why the target and job are shown first.
 func (s alertSubject) fields() []discordEmbedField {
+	return append(s.identityFields(), s.contextFields()...)
+}
+
+// identityFields are the inline three-column grid: what, where, how bad, when.
+func (s alertSubject) identityFields() []discordEmbedField {
 	fields := []discordEmbedField{
 		{Name: "Severity", Value: fmt.Sprintf("%s %s", severityColor(s.Severity), s.Severity), Inline: true},
 		{Name: "Environment", Value: orUnknown(s.Environment), Inline: true},
@@ -1132,6 +1137,12 @@ func (s alertSubject) fields() []discordEmbedField {
 			Inline: true,
 		})
 	}
+	return fields
+}
+
+// contextFields are the full-width blocks that follow the inline grid.
+func (s alertSubject) contextFields() []discordEmbedField {
+	var fields []discordEmbedField
 	if labels := s.contextLabelLine(); labels != "" {
 		fields = append(fields, discordEmbedField{Name: "Context", Value: labels, Inline: false})
 	}
@@ -1185,34 +1196,61 @@ func (s alertSubject) plainContextLabelLine() string {
 	return strings.Join(parts, " · ")
 }
 
-// alertMetaLabels describe the alert or its routing, not the thing it is
-// about. They are dropped from the context line: `actionable=true` and
-// `grafana_folder=Storage` do not help anyone triage.
-var alertMetaLabels = map[string]struct{}{
+// alertPlumbingLabels describe the alert or its routing, not the thing it is
+// about. They are dropped from the context line: `actionable=true`,
+// `grafana_folder=Storage` and `ref_id=A` do not help anyone triage.
+var alertPlumbingLabels = map[string]struct{}{
 	"alertname": {}, "rulename": {}, "rule_uid": {}, "ruleuid": {},
 	"grafana_folder": {}, "send_to_pamawas": {}, "severity": {},
 	"__name__": {}, "__alert_rule_uid__": {}, "__alert_rule_namespace_uid__": {},
 	"fingerprint": {}, "grafana_fingerprint": {}, "orgid": {}, "receiver": {},
 	"state": {}, "status": {}, "datasource": {}, "datasource_uid": {},
 	"actionable": {}, "dashboard": {}, "panel": {}, "contactpoint": {},
-	"group": {}, "version": {},
+	"group": {}, "version": {}, "ref_id": {}, "uid": {},
+}
+
+// alertProducerLabels identify the exporter that produced the metric, not the
+// workload it is about. They are only dropped when the alert also carries a
+// more specific subject label (see alertSpecificSubjectLabels): `instance` and
+// `job` are the subject on a node or scrape-target alert, but they name
+// kube-state-metrics on a pod alert.
+var alertProducerLabels = map[string]struct{}{
+	"instance": {}, "job": {}, "target": {},
+	"service": {}, "service_name": {}, "app": {},
+	"app_kubernetes_io_name": {}, "app_kubernetes_io_component": {},
+	"app_kubernetes_io_version": {}, "application": {},
+}
+
+// alertSpecificSubjectLabels name a subject more specific than the scrape
+// target: a pod, a Ceph daemon or pool, a database, a replica, an HPA, a
+// certificate, a Proxmox/MikroTik/Ubiquiti device. When one is present,
+// producer labels are upstream identity and are omitted.
+//
+// The list mirrors the subject labels the fleet's alert rules actually carry.
+// A label nobody anticipated still renders: production labels are only hidden
+// when one of these is present, so an unknown shape loses nothing.
+var alertSpecificSubjectLabels = []string{
+	"pod", "container", "container_name",
+	"ceph_daemon", "pool_id",
+	"datname", "database", "db",
+	"master_host",
+	"horizontalpodautoscaler", "deployment", "image",
+	"name", "filepath",
+	"routerboard_name", "ubntStaName", "ubntStaMac",
+	"id",
 }
 
 // contextLabelKeys orders the labels a reader scans for first, then adds the
-// rest alphabetically so an unanticipated label still appears. Values already
-// shown as Target/Job are omitted.
+// rest alphabetically so an unanticipated label still appears.
 func (s alertSubject) contextLabelKeys() []string {
 	if len(s.Labels) == 0 {
 		return nil
 	}
+	hasSpecificSubject := s.hasSpecificSubject()
 	keys := make([]string, 0, len(s.Labels))
 	seen := make(map[string]struct{}, len(s.Labels))
 	add := func(key string) {
-		if _, meta := alertMetaLabels[key]; meta {
-			return
-		}
-		value := strings.TrimSpace(s.Labels[key])
-		if value == "" || value == s.Target || value == s.Job {
+		if !s.showContextLabel(key, hasSpecificSubject) {
 			return
 		}
 		if _, ok := seen[key]; ok {
@@ -1239,6 +1277,32 @@ func (s alertSubject) contextLabelKeys() []string {
 		keys = keys[:alertLabelDisplayLimit]
 	}
 	return keys
+}
+
+// hasSpecificSubject reports whether the alert names something more specific
+// than a scrape target.
+func (s alertSubject) hasSpecificSubject() bool {
+	for _, key := range alertSpecificSubjectLabels {
+		if strings.TrimSpace(s.Labels[key]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// showContextLabel decides whether one label belongs on the card.
+func (s alertSubject) showContextLabel(key string, hasSpecificSubject bool) bool {
+	if _, plumbing := alertPlumbingLabels[key]; plumbing {
+		return false
+	}
+	value := strings.TrimSpace(s.Labels[key])
+	if value == "" || value == s.Target || value == s.Job {
+		return false
+	}
+	if _, producer := alertProducerLabels[key]; producer && hasSpecificSubject {
+		return false
+	}
+	return true
 }
 
 // linksLine renders the source and silence links when the source supplied
@@ -1334,11 +1398,11 @@ func ordinal(n int) string {
 // the investigation will follow up. The follow-up report arrives later as its
 // own cards with the findings.
 func buildAlertEmbed(subject alertSubject) discordEmbed {
-	fields := subject.fields()
+	fields := subject.identityFields()
 	// "Firing for" is the urgency signal: a 30-second blip and a 40-minute
 	// outage read identically from a start timestamp alone, and the reader
 	// would have to subtract it from the clock to find out which this is.
-	// It also completes the inline grid at two full rows of three.
+	// It stays in the inline grid, before the full-width context blocks.
 	if !subject.StartedAt.IsZero() {
 		fields = append(fields, discordEmbedField{
 			Name:   "Firing for",
@@ -1346,6 +1410,7 @@ func buildAlertEmbed(subject alertSubject) discordEmbed {
 			Inline: true,
 		})
 	}
+	fields = append(fields, subject.contextFields()...)
 	fields = trimAlertFields(fields)
 
 	// The source's own summary and description lead the card: they answer
