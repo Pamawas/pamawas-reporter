@@ -43,8 +43,9 @@ const (
 // One line each, clipped: the digest is scanned, not read. The full findings
 // stay in the database and are served per incident on demand.
 const (
-	digestCauseLimit  = 180
-	digestActionLimit = 140
+	digestCauseLimit       = 180
+	digestActionLimit      = 140
+	digestObservationLimit = 140
 
 	// Per-item limits on a single-incident card. Generous, because this card is
 	// the one place a reader expects detail — but bounded, because one runaway
@@ -239,11 +240,7 @@ func digestOpenSection(sb *strings.Builder, open []models.Incident, evidence map
 		affected []string
 		count    int
 		earliest time.Time
-		// evidenceFrom is the most recent occurrence, whose findings are the
-		// current ones. An older occurrence's cause may describe a different
-		// failure of the same condition.
-		evidenceFrom string
-		latest       time.Time
+		latest   models.Incident
 	}
 	var order []string
 	groups := make(map[string]*group)
@@ -254,7 +251,7 @@ func digestOpenSection(sb *strings.Builder, open []models.Incident, evidence map
 		if !ok {
 			g = &group{title: inc.Title, severity: inc.Severity,
 				affected: inc.AffectedServices, earliest: inc.StartedAt,
-				evidenceFrom: inc.ID, latest: inc.StartedAt}
+				latest: inc}
 			groups[key] = g
 			order = append(order, key)
 		}
@@ -262,53 +259,53 @@ func digestOpenSection(sb *strings.Builder, open []models.Incident, evidence map
 		if inc.StartedAt.Before(g.earliest) {
 			g.earliest = inc.StartedAt
 		}
-		if inc.StartedAt.After(g.latest) {
-			g.latest = inc.StartedAt
-			g.evidenceFrom = inc.ID
+		if inc.StartedAt.After(g.latest.StartedAt) {
+			g.latest = inc
 		}
 	}
 
 	fmt.Fprintf(sb, "\n**🔴 Needs attention**\n")
 	for i, key := range order {
 		g := groups[key]
-		if sb.Len() > discordMaxDescription-300 {
+		var row strings.Builder
+		fmt.Fprintf(&row, "• %s **%s**", severityColor(g.severity), clipSentence(g.title, digestObservationLimit))
+		if affected := strings.Join(g.affected, ", "); affected != "" {
+			fmt.Fprintf(&row, " · %s", clipSentence(affected, digestObservationLimit))
+		}
+		fmt.Fprintf(&row, " · open since %s", g.earliest.UTC().Format("15:04 UTC"))
+		if g.count > 1 {
+			fmt.Fprintf(&row, " (×%d, reopened)", g.count)
+		}
+		row.WriteString("\n")
+		writeDigestTriageLines(&row, g.latest, evidence[g.latest.ID])
+		if sb.Len()+row.Len() > discordMaxDescription-120 {
 			fmt.Fprintf(sb, "• _… and %d more conditions_\n", len(order)-i)
 			return
 		}
-
-		line := fmt.Sprintf("• %s **%s**", severityColor(g.severity), escapeDiscordMarkdown(g.title))
-		if affected := strings.Join(g.affected, ", "); affected != "" {
-			line += " · " + escapeDiscordMarkdown(affected)
-		}
-		fmt.Fprintf(sb, "%s · open since %s", line, g.earliest.UTC().Format("15:04 UTC"))
-		if g.count > 1 {
-			fmt.Fprintf(sb, " (×%d, reopened)", g.count)
-		}
-		sb.WriteString("\n")
-
-		writeDigestTriageLines(sb, evidence[g.evidenceFrom])
+		sb.WriteString(row.String())
 	}
 }
 
-// writeDigestTriageLines writes a one-line cause and a one-line action for an
-// open condition.
-//
-// Deliberately one line each and clipped: the digest is read in ten seconds.
-// The full findings, including every fact and every action, stay in the
-// database and are available per incident on demand.
-func writeDigestTriageLines(sb *strings.Builder, evList []models.Evidence) {
-	cause, actions, _ := triageFindings(evList)
-
-	if cause != nil {
-		label := "🎯"
-		if cause.Type == "hypothesis" {
-			label = "💭" // unconfirmed: say so with the icon, not a paragraph
+func writeDigestTriageLines(sb *strings.Builder, inc models.Incident, evList []models.Evidence) {
+	cause, actions, evidence := triageFindings(evList)
+	for _, finding := range evidence {
+		if finding.Type == "fact" && strings.TrimSpace(finding.Content) != "" {
+			fmt.Fprintf(sb, "  %s%s\n", clipSentence(finding.Content, digestObservationLimit), evidenceSourceSuffix(finding))
+			break
 		}
-		fmt.Fprintf(sb, "  %s %s\n", label, clipSentence(cause.Content, digestCauseLimit))
 	}
-	if len(actions) > 0 {
-		fmt.Fprintf(sb, "  🛠 %s\n", clipSentence(actions[0].Content, digestActionLimit))
+	switch {
+	case cause == nil:
+		sb.WriteString("  ❓ Cause unestablished.\n")
+	case cause.Type == "unknown":
+		fmt.Fprintf(sb, "  ❓ %s\n", clipSentence(cause.Content, digestCauseLimit))
+	case cause.Type == "hypothesis":
+		fmt.Fprintf(sb, "  💭 Possible cause (%0.f%% confidence) · %s\n",
+			cause.Confidence*100, clipSentence(cause.Content, digestCauseLimit))
+	default:
+		fmt.Fprintf(sb, "  🎯 Likely cause · %s\n", clipSentence(cause.Content, digestCauseLimit))
 	}
+	fmt.Fprintf(sb, "  🛠 **Next check** · %s\n", clipSentence(incidentNextCheck(inc, actions), digestActionLimit))
 }
 
 // clipSentence shortens text to at most limit runes, cutting at a word
@@ -316,14 +313,14 @@ func writeDigestTriageLines(sb *strings.Builder, evList []models.Evidence) {
 func clipSentence(s string, limit int) string {
 	flat := plainTypography(strings.Join(strings.Fields(s), " "))
 	if len([]rune(flat)) <= limit {
-		return escapeDiscordMarkdown(flat)
+		return truncateRunes(escapeDiscordMarkdown(flat), limit)
 	}
 	runes := []rune(flat)
 	cut := string(runes[:limit])
 	if idx := strings.LastIndex(cut, " "); idx > limit/2 {
 		cut = cut[:idx]
 	}
-	return escapeDiscordMarkdown(strings.TrimRight(cut, " ,.;:")) + "…"
+	return truncateRunes(escapeDiscordMarkdown(strings.TrimRight(cut, " ,.;:"))+"…", limit)
 }
 
 // plainTypography replaces em and en dashes with plain punctuation.
@@ -450,80 +447,9 @@ func splitByStatus(incidents []models.Incident) (open, recovered []models.Incide
 // nothing about the incident, and "Availability: 100.00%" on a card about a
 // critical outage actively misleads.
 func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Incident, evList []models.Evidence, inclusionReason string) discordEmbed {
-	embed := buildIncidentEmbed(report, inc, nil, inclusionReason)
-
-	cause, actions, evidence := triageFindings(evList)
-	supporting := make([]models.Evidence, 0, len(evidence))
-	gaps := make([]models.Evidence, 0)
-	for _, ev := range evidence {
-		if ev.Type == "unknown" {
-			gaps = append(gaps, ev)
-			continue
-		}
-		supporting = append(supporting, ev)
-	}
-
-	var sb strings.Builder
-
-	// What is broken leads the card. A reader opening this was paged about a
-	// specific thing; making them read a paragraph of analysis before reaching
-	// "what, where, how long" inverts their question. Discord renders the
-	// description above the fields, so this has to be in the description —
-	// fields alone always appear below the findings.
-	sb.WriteString(r.incidentHeadline(inc, report, evList))
-
-	// Preserve the rule's own account before the investigator's synthesis. It
-	// is what the alert actually reported, and it is available immediately.
-	if context := incidentAlertContextBlock(inc); context != "" {
-		sb.WriteString("\n" + context + "\n")
-	}
-
-	if len(supporting) > 0 {
-		observation := supporting[0]
-		fmt.Fprintf(&sb, "\n**Observation**\n%s%s\n", clipSentence(observation.Content, cardEvidenceLimit), evidenceSourceSuffix(observation))
-		supporting = supporting[1:]
-	}
-	if cause != nil {
-		// Say which kind of claim this is. A hypothesis is the investigator
-		// admitting it did not converge, and presenting that under "Likely
-		// cause" with no qualifier told a paged engineer the opposite of what
-		// the evidence supports.
-		switch cause.Type {
-		case "hypothesis":
-			fmt.Fprintf(&sb, "\n**💭 Possible cause** _(hypothesis, %.0f%% confidence, not confirmed)_\n", cause.Confidence*100)
-		case "unknown":
-			sb.WriteString("\n**❓ Cause assessment** _(unconfirmed)_\n")
-		default:
-			sb.WriteString("\n**🎯 Likely cause**\n")
-		}
-		fmt.Fprintf(&sb, "%s%s\n", clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
-	}
-	if len(actions) > 0 {
-		sb.WriteString("\n**🛠 Suggested actions**\n")
-		for i, rec := range actions {
-			fmt.Fprintf(&sb, "%d. %s\n", i+1, clipSentence(rec.Content, cardActionLimit))
-		}
-	}
-	if len(supporting) > 0 {
-		sb.WriteString("\n**📋 Supporting evidence**\n")
-		for _, ev := range supporting {
-			fmt.Fprintf(&sb, "%s %s%s\n",
-				evidenceIcon(ev.Type),
-				clipSentence(ev.Content, cardEvidenceLimit), evidenceSourceSuffix(ev))
-		}
-	}
-	if len(gaps) > 0 {
-		sb.WriteString("\n**❓ Evidence gaps**\n")
-		for _, gap := range gaps {
-			fmt.Fprintf(&sb, "• %s%s\n",
-				clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
-		}
-	}
-	if len(evList) == 0 {
-		sb.WriteString("_🔍 Investigation unavailable_")
-	}
-
-	embed.Description = truncateRunes(sb.String(), discordMaxDescription)
+	embed := buildIncidentEmbed(report, inc, evList, inclusionReason)
+	headline := truncateRunes(r.incidentHeadline(inc, report, evList), 500)
+	embed.Description = truncateRunes(headline+"\n"+embed.Description, discordMaxDescription)
 	// The headline above already states what is affected, how severe it is and
 	// how long it has been down, so those fields would repeat it in a second
 	// block below the findings. Keep only what the headline cannot carry:
@@ -815,8 +741,6 @@ func (s alertSubject) linksLineFor(sourceURL, silenceURL string) string {
 
 // buildIncidentEmbed renders one incident as a bordered card: colored left bar,
 // status in the title, bold metadata fields, and the investigation findings.
-// A nil evList leaves the description empty, so the caller can put its own
-// header there (see buildSingleIncidentEmbed).
 func buildIncidentEmbed(report models.Report, inc models.Incident, evList []models.Evidence, inclusionReason string) discordEmbed {
 	loc := loadLocation(report.Timezone)
 
@@ -875,19 +799,6 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 	}
 	fields = append(fields, discordEmbedField{Name: "Incident ID", Value: fmt.Sprintf("`%s`", inc.ID), Inline: false})
 
-	// Findings go in the description: it allows 4096 chars, where a field
-	// value stops at 1024. Findings are the substance of the report, so they
-	// must not be truncated to a single field. The source alert's own summary
-	// and description lead, so the card says what was observed even when the
-	// investigation produced nothing.
-	description := incidentAlertContextBlock(inc)
-	if evList != nil {
-		if description != "" {
-			description += "\n\n"
-		}
-		description += formatFindingsForEmbed(evList, discordMaxDescription)
-	}
-
 	for i := range fields {
 		fields[i].Name = truncateRunes(fields[i].Name, discordMaxFieldName)
 		fields[i].Value = truncateRunes(fields[i].Value, discordMaxFieldValue)
@@ -898,7 +809,7 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 
 	return discordEmbed{
 		Title:       truncateRunes(title, discordMaxTitle),
-		Description: truncateRunes(description, discordMaxDescription),
+		Description: truncateRunes(formatIncidentFindings(inc, evList), discordMaxDescription),
 		Color:       incidentColor(inc),
 		Fields:      fields,
 		Footer:      reportFooter(report),
@@ -920,60 +831,156 @@ func reportLabel(report models.Report) string {
 	return "🚨 Incident Report"
 }
 
-// formatFindingsForEmbed renders investigation findings as a compact list that
-// fits within budget characters.
-//
-// Each finding is tagged with the system it came from, so a reader can tell a
-// metric from a log line from the model's own inference without leaving the
-// card. Recommended actions are rendered as their own section: they answer
-// "what should I do", not "what did we find".
-func formatFindingsForEmbed(evList []models.Evidence, budget int) string {
-	if len(evList) == 0 {
-		return "_🔍 Investigation unavailable_"
-	}
-
-	findings, recommendations := splitRecommendations(evList)
-
-	var sb strings.Builder
-	sb.WriteString("**🔍 Investigation Findings**\n")
-	for i, ev := range findings {
-		line := fmt.Sprintf("%s **%s** (%.0f%%) %s%s\n",
-			evidenceIcon(ev.Type), strings.ToUpper(ev.Type), ev.Confidence*100,
-			escapeDiscordMarkdown(ev.Content), evidenceSourceSuffix(ev))
-		// Leave room for the truncation notice and the recommendations section.
-		if sb.Len()+len(line) > budget-200 {
-			fmt.Fprintf(&sb, "\n_… %d more findings omitted_\n", len(findings)-i)
-			break
-		}
-		sb.WriteString(line)
-	}
-
-	if len(recommendations) > 0 {
-		sb.WriteString("\n**🛠 Suggested Actions**\n")
-		for i, rec := range recommendations {
-			line := fmt.Sprintf("%d. %s\n", i+1, escapeDiscordMarkdown(rec.Content))
-			if sb.Len()+len(line) > budget-20 {
-				fmt.Fprintf(&sb, "_… %d more actions omitted_\n", len(recommendations)-i)
-				break
-			}
-			sb.WriteString(line)
-		}
-	}
-
-	return truncateRunes(sb.String(), budget)
+// harnessGapPrefixes are investigation-harness/provider limitations. They are
+// real facts about coverage, but rendering each one as a separate "finding"
+// turns an honest partial report into a wall of internal diagnostics.
+var harnessGapPrefixes = []string{
+	"investigation exhausted its turn budget",
+	"investigation reached its submission reserve",
+	"investigation deadline exceeded",
+	"prometheus queries were blocked",
+	"prometheus returned no relevant observations",
+	"prometheus query failed",
+	"prometheus was not queried",
+	"prometheus label discovery ran",
+	"prometheus query errors prevented",
+	"loki target discovery did not validate",
+	"loki query was blocked",
+	"loki has no log coverage",
+	"loki was not queried",
+	"loki label discovery ran",
+	"loki returned no relevant observations",
+	"loki query errors prevented",
+	"no loki log entries",
+	"investigation ended without a stated conclusion",
+	"investigation ended without a substantive conclusion",
+	"investigation limited. model provider unavailable",
+	"investigation ended because an internal processing error",
+	"the model only described",
 }
 
-// splitRecommendations partitions evidence into findings and suggested actions,
-// preserving each group's order.
-func splitRecommendations(evList []models.Evidence) (findings, recommendations []models.Evidence) {
-	for _, ev := range evList {
-		if ev.Type == evidenceTypeRecommendation {
-			recommendations = append(recommendations, ev)
-			continue
-		}
-		findings = append(findings, ev)
+func isHarnessGap(ev models.Evidence) bool {
+	if ev.Type != "unknown" {
+		return false
 	}
-	return findings, recommendations
+	if strings.HasPrefix(ev.SourceDetail, "recorded query coverage") {
+		return true
+	}
+	lowered := strings.ToLower(strings.TrimSpace(ev.Content))
+	for _, prefix := range harnessGapPrefixes {
+		if strings.HasPrefix(lowered, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// summarizeHarnessGaps collapses coverage limitations into at most two
+// reader-facing sentences. The exact provider internals stay in the stored
+// evidence; the card says what the reader needs to know instead.
+func summarizeHarnessGaps(gaps []models.Evidence) string {
+	hasLoki, hasPrometheus, hasModel := false, false, false
+	for _, gap := range gaps {
+		lowered := strings.ToLower(gap.Content)
+		switch {
+		case gap.Source == "loki" || strings.HasPrefix(lowered, "loki") || strings.HasPrefix(lowered, "no loki"):
+			hasLoki = true
+		case gap.Source == "prometheus" || strings.HasPrefix(lowered, "prometheus"):
+			hasPrometheus = true
+		case gap.SourceDetail == "llm_provider_unavailable" || strings.Contains(lowered, "model provider unavailable"):
+			hasModel = true
+		}
+	}
+	var parts []string
+	if hasPrometheus {
+		parts = append(parts, "Prometheus had no relevant observation in the incident window.")
+	}
+	if hasLoki {
+		parts = append(parts, "Logs were unavailable for this subject.")
+	}
+	if len(parts) == 0 {
+		if hasModel {
+			return "The model was unavailable for the write-up."
+		}
+		return "The investigation did not finish gathering evidence."
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatIncidentFindings(inc models.Incident, evList []models.Evidence) string {
+	cause, actions, evidence := triageFindings(evList)
+	var facts, gaps, harnessGaps []models.Evidence
+	for _, ev := range evidence {
+		switch {
+		case isHarnessGap(ev):
+			harnessGaps = append(harnessGaps, ev)
+		case ev.Type == "unknown":
+			gaps = append(gaps, ev)
+		case ev.Type == "fact" && strings.TrimSpace(ev.Content) != "":
+			facts = append(facts, ev)
+		}
+	}
+	var sb strings.Builder
+	sb.WriteString("**What we know**\n")
+	if context := incidentAlertContextBlock(inc); context != "" {
+		sb.WriteString(truncateRunes(context, 700) + "\n")
+	}
+	if len(facts) == 0 && strings.TrimSpace(inc.AlertSummary+inc.AlertDescription+inc.AlertValue) == "" {
+		fmt.Fprintf(&sb, "The alert source reported %s.\n", clipSentence(inc.Title, cardEvidenceLimit))
+	}
+	if len(facts) > 0 {
+		fmt.Fprintf(&sb, "%s%s\n", clipSentence(facts[0].Content, cardEvidenceLimit), evidenceSourceSuffix(facts[0]))
+	}
+	if cause != nil && cause.Type != "unknown" {
+		if cause.Type == "hypothesis" {
+			fmt.Fprintf(&sb, "\n**Possible cause** _(hypothesis, %.0f%% confidence)_\n", cause.Confidence*100)
+		} else {
+			sb.WriteString("\n**Likely cause**\n")
+		}
+		fmt.Fprintf(&sb, "%s%s\n", clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
+	}
+	sb.WriteString("\n**What is not established**\n")
+	switch {
+	case cause == nil:
+		sb.WriteString("The causal mechanism is unestablished.\n")
+	case cause.Type == "unknown":
+		fmt.Fprintf(&sb, "%s\n", clipSentence(cause.Content, cardEvidenceLimit))
+	default:
+		sb.WriteString("The proposed mechanism still needs confirmation.\n")
+	}
+	if len(harnessGaps) > 0 {
+		fmt.Fprintf(&sb, "**Investigation incomplete** · %s\n", summarizeHarnessGaps(harnessGaps))
+	} else if len(evList) == 0 {
+		sb.WriteString("**Investigation incomplete** · No investigation evidence was available.\n")
+	}
+	if len(gaps) > 0 {
+		gap := gaps[0]
+		fmt.Fprintf(&sb, "• %s%s\n", clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
+	}
+	fmt.Fprintf(&sb, "\n**Next check**\n%s\n", clipSentence(incidentNextCheck(inc, actions), cardActionLimit))
+	if len(facts) > 1 {
+		sb.WriteString("\n**Supporting evidence**\n")
+		for _, fact := range facts[1:] {
+			fmt.Fprintf(&sb, "• %s%s\n", clipSentence(fact.Content, cardEvidenceLimit), evidenceSourceSuffix(fact))
+		}
+	}
+	return sb.String()
+}
+
+func incidentNextCheck(inc models.Incident, actions []models.Evidence) string {
+	for _, action := range actions {
+		if strings.TrimSpace(action.Content) != "" {
+			return action.Content
+		}
+	}
+	target := inc.Target
+	if target == "" {
+		target = affectedLabel(inc)
+	}
+	if target == "" {
+		target = inc.Title
+	}
+	return fmt.Sprintf("Inspect the source rule evaluation for %s at the incident onset and check which signal triggered it.", target)
 }
 
 // incidentColor picks the left-bar color: green once resolved, otherwise the

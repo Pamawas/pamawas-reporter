@@ -676,7 +676,7 @@ func writeIncidentDetailsList(sb *strings.Builder, incidents []models.Incident, 
 			fmt.Fprintf(sb, "   Resolved: %s\n", inc.ResolvedAt.In(loadLocation(timezone)).Format("2006-01-02 15:04:05 MST"))
 		}
 
-		writeEvidence(sb, incidentEvidence[inc.ID])
+		sb.WriteString(formatIncidentFindings(inc, incidentEvidence[inc.ID]))
 
 		sb.WriteString("\n")
 	}
@@ -720,43 +720,6 @@ func affectedLabel(inc models.Incident) string {
 // claim about the incident. Kept separate so the card can present actions as
 // actions instead of mixing them into the evidence list.
 const evidenceTypeRecommendation = "recommendation"
-
-// writeEvidence writes the investigation findings for an incident, or a notice
-// that no investigation was available. Recommended actions are separated from
-// the evidence: they are what to do, not what was found.
-func writeEvidence(sb *strings.Builder, evList []models.Evidence) {
-	if len(evList) == 0 {
-		sb.WriteString("   🔍 Investigation Findings: investigation unavailable\n")
-		return
-	}
-	sb.WriteString("   🔍 Investigation Findings:\n")
-	for _, ev := range evList {
-		if ev.Type == evidenceTypeRecommendation {
-			continue
-		}
-		fmt.Fprintf(sb, "      %s [%s] (%.0f%%) %s%s\n",
-			evidenceIcon(ev.Type), strings.ToUpper(ev.Type), ev.Confidence*100,
-			ev.Content, evidenceSourceSuffix(ev))
-	}
-	writeRecommendations(sb, evList)
-}
-
-// writeRecommendations writes the investigation's suggested actions, if any.
-func writeRecommendations(sb *strings.Builder, evList []models.Evidence) {
-	var recs []models.Evidence
-	for _, ev := range evList {
-		if ev.Type == evidenceTypeRecommendation {
-			recs = append(recs, ev)
-		}
-	}
-	if len(recs) == 0 {
-		return
-	}
-	sb.WriteString("   🛠 Suggested Actions:\n")
-	for i, ev := range recs {
-		fmt.Fprintf(sb, "      %d. %s\n", i+1, ev.Content)
-	}
-}
 
 // evidenceSourceSuffix identifies provenance. Exact queries and selectors stay
 // in evidence.source_detail and tool_executions for audit, not in report prose.
@@ -952,16 +915,7 @@ func writeIncidentCardV2(sb *strings.Builder, inc models.Incident, evList []mode
 	}
 	fmt.Fprintf(sb, "🔖 ID: `%s`\n", inc.ID)
 
-	if len(evList) == 0 {
-		sb.WriteString("🔍 Investigation Findings: investigation unavailable\n")
-	} else {
-		sb.WriteString("🔍 **Investigation Findings:**\n")
-		for _, ev := range evList {
-			fmt.Fprintf(sb, "• %s %s %s%s\n",
-				evidenceIcon(ev.Type), strings.ToUpper(ev.Type), ev.Content, evidenceSourceSuffix(ev))
-		}
-	}
-
+	sb.WriteString(formatIncidentFindings(inc, evList))
 	sb.WriteString("\n")
 }
 

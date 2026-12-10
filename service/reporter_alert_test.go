@@ -291,7 +291,7 @@ func TestFindingsCiteTheirSourceAndSeparateActions(t *testing.T) {
 			Confidence: 0.8},
 	}
 
-	out := formatFindingsForEmbed(evList, discordMaxDescription)
+	out := formatIncidentFindings(models.Incident{}, evList)
 
 	// Underscores are escaped: Discord treats a bare one as an italic
 	// delimiter, which deletes the character and italicises the rest of the
@@ -308,10 +308,10 @@ func TestFindingsCiteTheirSourceAndSeparateActions(t *testing.T) {
 	if !strings.Contains(out, "_[inferred]_") {
 		t.Errorf("synthesized finding must be marked as inference, got:\n%s", out)
 	}
-	if !strings.Contains(out, "**🛠 Suggested Actions**") {
+	if !strings.Contains(out, "**Next check**") {
 		t.Errorf("recommendations must have their own section, got:\n%s", out)
 	}
-	if !strings.Contains(out, "1. Pin netbird-agent to a stable relay") {
+	if !strings.Contains(out, "Pin netbird-agent to a stable relay") {
 		t.Errorf("recommendation text missing, got:\n%s", out)
 	}
 	// The action must not appear as an evidence line as well.
@@ -366,8 +366,8 @@ func TestSingleIncidentCardReadsObservationThenCauseThenAction(t *testing.T) {
 
 	desc := embed.Description
 	causeAt := strings.Index(desc, "Likely cause")
-	actionAt := strings.Index(desc, "Suggested actions")
-	observationAt := strings.Index(desc, "Observation")
+	actionAt := strings.Index(desc, "Next check")
+	observationAt := strings.Index(desc, "What we know")
 	if causeAt < 0 || actionAt < 0 || observationAt < 0 {
 		t.Fatalf("missing a section; got:\n%s", desc)
 	}
@@ -387,9 +387,9 @@ func TestPartialInvestigationCardShowsCauseAssessmentAndActions(t *testing.T) {
 		{ID: "cause", Type: "unknown", Content: "Root cause is unconfirmed.", Source: "system", SourceDetail: "causal-verdict enforcement"},
 		{ID: "action", Type: "recommendation", Content: "Inspect the changing workload", Source: "system", Confidence: 1},
 	})
-	causeAt := strings.Index(embed.Description, "Cause assessment")
-	actionAt := strings.Index(embed.Description, "Suggested actions")
-	observationAt := strings.Index(embed.Description, "Observation")
+	causeAt := strings.Index(embed.Description, "What is not established")
+	actionAt := strings.Index(embed.Description, "Next check")
+	observationAt := strings.Index(embed.Description, "What we know")
 	if observationAt < 0 || causeAt <= observationAt || actionAt <= causeAt {
 		t.Fatalf("missing or misplaced partial-report sections: %s", embed.Description)
 	}
@@ -409,8 +409,8 @@ func TestSourceGapIsNotRenderedAsSupportingEvidence(t *testing.T) {
 		{ID: "action", Type: "recommendation", Content: "Compare disk queue depth", Source: "system"},
 	})
 
-	supportAt := strings.Index(embed.Description, "Observation")
-	gapAt := strings.Index(embed.Description, "Evidence gaps")
+	supportAt := strings.Index(embed.Description, "What we know")
+	gapAt := strings.Index(embed.Description, "What is not established")
 	if supportAt < 0 || gapAt <= supportAt {
 		t.Fatalf("supporting evidence and gaps must be separate sections: %s", embed.Description)
 	}
@@ -757,7 +757,7 @@ func TestEvidenceUnderscoresAreEscaped(t *testing.T) {
 		Confidence:   1.0,
 	}
 
-	out := formatFindingsForEmbed([]models.Evidence{ev}, discordMaxDescription)
+	out := formatIncidentFindings(models.Incident{}, []models.Evidence{ev})
 
 	if strings.Contains(out, "symptom_keywords") {
 		t.Errorf("an unescaped underscore survived and would be eaten by Discord:\n%s", out)
@@ -767,7 +767,7 @@ func TestEvidenceUnderscoresAreEscaped(t *testing.T) {
 	}
 	// The italic marker this package emits must survive so the suffix still
 	// renders as a citation rather than as literal punctuation.
-	if !strings.Contains(out, " _[incident history]_") || !strings.HasSuffix(strings.TrimSpace(out), "]_") {
+	if !strings.Contains(out, " _[incident history]_\n") {
 		t.Errorf("source citation must keep its italic markers:\n%s", out)
 	}
 }
@@ -859,7 +859,7 @@ func TestIncidentCardReportsObservedAlertStateAndInvestigationLimit(t *testing.T
 	card := r.buildSingleIncidentEmbed(report, inc, evidence, "high_severity_immediate")
 	text := r.generateReportContent(report, []models.Incident{inc}, map[string][]models.Evidence{inc.ID: evidence}, nil, -1)
 	for _, body := range []string{text, card.Description} {
-		if !strings.Contains(body, "400.45 ms") || !strings.Contains(body, "Investigation limited. Model provider unavailable.") {
+		if !strings.Contains(body, "400.45 ms") || !strings.Contains(body, "The model was unavailable for the write-up.") {
 			t.Fatalf("missing source observation or provider outcome in %q", body)
 		}
 	}
@@ -1329,5 +1329,58 @@ func TestAlertContextClassifiesLabelsByShape(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCardsCollapseHarnessGaps keeps internal coverage diagnostics out of the
+// reader-facing narrative. A partial investigation is still useful; a list of
+// "turn budget exhausted" / "selector did not validate" lines is not.
+func TestCardsCollapseHarnessGaps(t *testing.T) {
+	evList := []models.Evidence{
+		{ID: "f1", Type: "fact", Content: "apply latency peaked at 283 ms", Source: "prometheus", Confidence: 1},
+		{ID: "g1", Type: "unknown", Content: "Investigation exhausted its turn budget without submitting findings.", Source: "system"},
+		{ID: "g2", Type: "unknown", Content: "Loki target discovery did not validate an exact selector. No data query ran.", Source: "system"},
+		{ID: "g3", Type: "unknown", Content: "Prometheus queries were blocked by scope or admission checks.", Source: "system"},
+		{ID: "a1", Type: "recommendation", Content: "Check pve2 disk queue depth", Source: "system"},
+	}
+
+	embed := buildSingleIncidentEmbedForTest(models.Incident{
+		ID: "inc_1", Title: "Ceph OSD High Latency", Status: "open",
+		Severity: "warning", StartedAt: time.Now().Add(-time.Minute),
+	}, evList)
+
+	for _, raw := range []string{"exhausted its turn budget", "did not validate an exact selector", "blocked by scope"} {
+		if strings.Contains(embed.Description, raw) {
+			t.Errorf("card leaked harness diagnostic %q:\n%s", raw, embed.Description)
+		}
+	}
+	for _, want := range []string{"Investigation incomplete", "Prometheus had no relevant observation", "Logs were unavailable", "Check pve2 disk queue depth"} {
+		if !strings.Contains(embed.Description, want) {
+			t.Errorf("card missing %q:\n%s", want, embed.Description)
+		}
+	}
+
+	multi := formatIncidentFindings(models.Incident{}, evList)
+	if strings.Contains(multi, "exhausted its turn budget") {
+		t.Errorf("multi-incident card leaked harness diagnostic:\n%s", multi)
+	}
+	if !strings.Contains(multi, "Investigation incomplete") {
+		t.Errorf("multi-incident card missing the collapsed notice:\n%s", multi)
+	}
+}
+
+func TestIncidentCardWithoutFindingsUsesSourceObservationAndNextCheck(t *testing.T) {
+	inc := models.Incident{
+		Title: "Kubernetes Container OOMKilled", Target: "jobs/worker/runner",
+		AlertValue: "reason=OOMKilled",
+	}
+	card := buildIncidentEmbed(models.Report{}, inc, nil, "")
+	for _, want := range []string{
+		"What we know", "reason=OOMKilled", "What is not established", "Investigation incomplete",
+		"Next check", "jobs/worker/runner at the incident onset",
+	} {
+		if !strings.Contains(card.Description, want) {
+			t.Errorf("card missing %q:\n%s", want, card.Description)
+		}
 	}
 }

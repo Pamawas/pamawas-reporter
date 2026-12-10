@@ -168,7 +168,7 @@ func TestHighSeverityReportIsOneTriageCard(t *testing.T) {
 	card, _ := embeds[0].(map[string]interface{})
 	require.Equal(t, float64(0xE74C3C), card["color"], "critical incident card must be red")
 	desc, _ := card["description"].(string)
-	require.Contains(t, desc, "Observation")
+	require.Contains(t, desc, "What we know")
 	require.Contains(t, desc, "CPU load spiked to 17")
 	require.NotContains(t, desc, "Investigation unavailable")
 	require.NotContains(t, desc, "Availability:")
@@ -225,6 +225,8 @@ func TestDailyDigestGroupsOpenConditions(t *testing.T) {
 	require.Equal(t, 1, strings.Count(out, "Monitoring Target Down"),
 		"the condition must appear once, not once per incident")
 	require.Contains(t, out, "open since")
+	require.Contains(t, out, "Cause unestablished")
+	require.Contains(t, out, "Next check** · Inspect the source rule evaluation for last-labs")
 }
 
 // TestDailyDigestShowsCauseAndActionForOpenConditions pins what the morning
@@ -254,9 +256,8 @@ func TestDailyDigestShowsCauseAndActionForOpenConditions(t *testing.T) {
 
 	require.Contains(t, out, "netbird-agent tunnel dropped")
 	require.Contains(t, out, "Restart netbird-agent")
-	// Facts stay out of the digest: they are what the full findings are for.
-	require.NotContains(t, out, "up metric dropped to 0",
-		"the digest gets a cause and an action, not the evidence list")
+	require.Contains(t, out, "up metric dropped to 0")
+	require.Contains(t, out, "Next check")
 }
 
 // TestDailyDigestMarksAHypothesisAsUnconfirmed keeps the digest honest: an
