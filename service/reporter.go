@@ -778,23 +778,6 @@ func evidenceSourceLabel(source string) string {
 	return source
 }
 
-// evidenceIcon returns the emoji icon for a given evidence type.
-func evidenceIcon(evType string) string {
-	switch evType {
-	case "fact":
-		return "✅"
-	case "likely_cause":
-		return "🎯"
-	case "hypothesis":
-		return "💭"
-	case "unknown":
-		return "❓"
-	case evidenceTypeRecommendation:
-		return "🛠"
-	}
-	return "📝"
-}
-
 // statusColor returns an emoji status badge for the given incident status.
 func statusColor(status string) string {
 	switch status {
