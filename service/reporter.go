@@ -1325,102 +1325,124 @@ func (r *Reporter) deliverReport(ctx context.Context, report models.Report) {
 	r.updateReportDeliveryStatus(ctx, report.ID)
 }
 
-// deliverChannel delivers a report via a single channel with retry logic
+// deliverChannel delivers a report via a single channel with retry logic.
 func (r *Reporter) deliverChannel(ctx context.Context, report models.Report, channel string, sendFn func(context.Context, models.Report) error, destinationKey string) {
-	maxAttempts := 3
-	baseDelay := 10 * time.Second
+	const maxAttempts = 3
+	const baseDelay = 10 * time.Second
 
 	cb := r.circuitBreakerFor(channel)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		// Circuit breaker: skip if channel is open.
-		//
-		// This is a deferral, not a delivery failure. The report is intact and
-		// the outage that tripped the breaker is transient, so the attempt goes
-		// back on the retry queue for after the reset window. Marking it
-		// failed_terminal here is what dropped reports during the 2026-12-14
-		// DNS outage.
+		// A circuit-open channel is a deferral, not a delivery failure. The
+		// report is intact and the outage is transient, so the attempt goes
+		// back on the retry queue for after the reset window.
 		if !cb.Allow() {
-			log.Warn().Str("channel", channel).Str("report_id", report.ID).
-				Msg("Circuit breaker open, deferring delivery attempt")
-			r.metrics.DeliveryTotal.WithLabelValues(channel, "circuit_open").Inc()
-			if attemptID, claimErr := r.claimDeliveryAttempt(ctx, report.ID, channel, destinationKey); claimErr == nil {
-				nextAttempt := time.Now().Add(cb.ResetTimeout())
-				if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "circuit_open", &nextAttempt); updateErr != nil {
-					log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status for circuit_open")
-				}
-			}
+			r.deferWhileCircuitOpen(ctx, report, channel, destinationKey, attempt, cb)
 			return
 		}
 
-		// Claim the delivery attempt
 		attemptID, err := r.claimDeliveryAttempt(ctx, report.ID, channel, destinationKey)
 		if err != nil {
-			// Already sent by another worker, or claimed under a live lease.
-			// That is a normal race, not an error.
-			if isClaimUnavailable(err) {
-				return
+			// Already sent by another worker, or claimed under a live lease:
+			// a normal race, not an error.
+			if !isClaimUnavailable(err) {
+				log.Error().Err(err).Str("channel", channel).Str("report_id", report.ID).
+					Msg("Failed to claim delivery attempt")
 			}
-			log.Error().Err(err).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to claim delivery attempt")
 			return
 		}
 
-		// Update status to sending
 		if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusSending, attempt, "", nil); updateErr != nil {
-			log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
+			log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+				Msg("Failed to update delivery attempt status")
 			return
 		}
 
-		// Send the report
 		err = sendFn(ctx, report)
-
 		if err == nil {
-			// Success
-			cb.OnSuccess()
-			r.metrics.DeliveryTotal.WithLabelValues(channel, "sent").Inc()
-			if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusSent, attempt, "", nil); updateErr != nil {
-				log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
-			}
-			log.Info().Str("channel", channel).Str("report_id", report.ID).Msg("Report delivered successfully")
+			r.recordDeliverySuccess(ctx, report, channel, attemptID, attempt, cb)
 			return
 		}
 
-		// Check if error is retryable
 		if r.isRetryableError(err) {
 			cb.OnFailure()
 			r.metrics.DeliveryTotal.WithLabelValues(channel, "retryable").Inc()
 			if attempt < maxAttempts {
-				// Short in-process retry.
 				delay := baseDelay * time.Duration(attempt)
-				nextAttempt := time.Now().Add(delay)
-				if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "", &nextAttempt); updateErr != nil {
-					log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
-				}
-				log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).Int("attempt", attempt).Msg("Delivery failed, will retry")
+				r.scheduleInProcessRetry(ctx, report, channel, attemptID, attempt, err, delay)
 				time.Sleep(delay)
 				continue
 			}
 			// In-process attempts are spent, but the cause is transient. Leave
 			// the attempt on the retry queue for the delivery worker instead of
 			// dropping a report an outage will accept a few minutes later.
-			nextAttempt := time.Now().Add(time.Minute)
-			if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, r.classifyError(err), &nextAttempt); updateErr != nil {
-				log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
-			}
-			log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).Msg("Delivery deferred to retry worker")
+			r.deferToRetryWorker(ctx, report, channel, attemptID, attempt, err)
 			return
 		}
 
-		// Terminal failure
-		cb.OnFailure()
-		r.metrics.DeliveryTotal.WithLabelValues(channel, "failed_terminal").Inc()
-		safeErrorCode := r.classifyError(err)
-		if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusFailedTerminal, attempt, safeErrorCode, nil); updateErr != nil {
-			log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
-		}
-		log.Error().Err(err).Str("channel", channel).Str("report_id", report.ID).Str("safe_error_code", safeErrorCode).Msg("Delivery failed terminally")
+		r.recordTerminalFailure(ctx, report, channel, attemptID, attempt, err, cb)
 		return
 	}
+}
+
+// deferWhileCircuitOpen releases the claim and puts the attempt back on the
+// queue for after the breaker's reset window.
+func (r *Reporter) deferWhileCircuitOpen(ctx context.Context, report models.Report, channel, destinationKey string, attempt int, cb *CircuitBreaker) {
+	log.Warn().Str("channel", channel).Str("report_id", report.ID).
+		Msg("Circuit breaker open, deferring delivery attempt")
+	r.metrics.DeliveryTotal.WithLabelValues(channel, "circuit_open").Inc()
+
+	attemptID, err := r.claimDeliveryAttempt(ctx, report.ID, channel, destinationKey)
+	if err != nil {
+		return
+	}
+	nextAttempt := time.Now().Add(cb.ResetTimeout())
+	if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "circuit_open", &nextAttempt); updateErr != nil {
+		log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+			Msg("Failed to update delivery attempt status for circuit_open")
+	}
+}
+
+func (r *Reporter) recordDeliverySuccess(ctx context.Context, report models.Report, channel, attemptID string, attempt int, cb *CircuitBreaker) {
+	cb.OnSuccess()
+	r.metrics.DeliveryTotal.WithLabelValues(channel, "sent").Inc()
+	if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusSent, attempt, "", nil); updateErr != nil {
+		log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+			Msg("Failed to update delivery attempt status")
+	}
+	log.Info().Str("channel", channel).Str("report_id", report.ID).Msg("Report delivered successfully")
+}
+
+func (r *Reporter) scheduleInProcessRetry(ctx context.Context, report models.Report, channel, attemptID string, attempt int, err error, delay time.Duration) {
+	nextAttempt := time.Now().Add(delay)
+	if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "", &nextAttempt); updateErr != nil {
+		log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+			Msg("Failed to update delivery attempt status")
+	}
+	log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).
+		Int("attempt", attempt).Msg("Delivery failed, will retry")
+}
+
+func (r *Reporter) deferToRetryWorker(ctx context.Context, report models.Report, channel, attemptID string, attempt int, err error) {
+	nextAttempt := time.Now().Add(time.Minute)
+	if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, r.classifyError(err), &nextAttempt); updateErr != nil {
+		log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+			Msg("Failed to update delivery attempt status")
+	}
+	log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).
+		Msg("Delivery deferred to retry worker")
+}
+
+func (r *Reporter) recordTerminalFailure(ctx context.Context, report models.Report, channel, attemptID string, attempt int, err error, cb *CircuitBreaker) {
+	cb.OnFailure()
+	r.metrics.DeliveryTotal.WithLabelValues(channel, "failed_terminal").Inc()
+	safeErrorCode := r.classifyError(err)
+	if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusFailedTerminal, attempt, safeErrorCode, nil); updateErr != nil {
+		log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).
+			Msg("Failed to update delivery attempt status")
+	}
+	log.Error().Err(err).Str("channel", channel).Str("report_id", report.ID).
+		Str("safe_error_code", safeErrorCode).Msg("Delivery failed terminally")
 }
 
 // claimDeliveryAttempt claims a pending delivery attempt for processing
@@ -2628,17 +2650,19 @@ func (r *Reporter) RetryDueDeliveries(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil {
+			log.Error().Err(closeErr).Msg("Failed to close delivery retry rows")
+		}
+	}()
+
 	var reportIDs []string
 	for rows.Next() {
 		var id string
 		if scanErr := rows.Scan(&id); scanErr != nil {
-			_ = rows.Close()
 			return 0, scanErr
 		}
 		reportIDs = append(reportIDs, id)
-	}
-	if closeErr := rows.Close(); closeErr != nil {
-		return 0, closeErr
 	}
 	if err := rows.Err(); err != nil {
 		return 0, err
