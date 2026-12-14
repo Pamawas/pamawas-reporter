@@ -167,9 +167,15 @@ func deterministicDailySummary(incidents []models.Incident) string {
 			resolved++
 		}
 	}
+	// Counts stay numeric because they are scanned, not read as prose. Only the
+	// verb agrees: "1 remain open" was the first line of the 2026-12-13 digest.
+	remain := "remain"
+	if open == 1 {
+		remain = "remains"
+	}
 	summary := fmt.Sprintf(
-		"%d incidents were recorded, %d remain open or under investigation and %d resolved.",
-		len(incidents), open, resolved,
+		"%d incidents were recorded, %d %s open or under investigation and %d resolved.",
+		len(incidents), open, remain, resolved,
 	)
 	if suppressed := len(incidents) - open - resolved; suppressed > 0 {
 		summary += fmt.Sprintf(" %d suppressed.", suppressed)

@@ -427,10 +427,13 @@ func TestDailyReportAndDiscordUseSameSnapshotOnRedelivery(t *testing.T) {
 	content := r.generateReportContent(report, incidents, nil, nil, -1)
 	message := r.renderDiscordMessage(report, incidents, nil, nil, -1)
 	for _, body := range []string{content, message.Embeds[0].Description} {
-		require.Contains(t, body, "1 remain open or under investigation and 1 resolved")
+		require.Contains(t, body, "1 remains open or under investigation and 1 resolved")
 		require.Contains(t, body, "1 suppressed")
 		require.Contains(t, body, "TestAlert")
-		require.Contains(t, body, "Availability: unavailable")
+		// No availability line when no metric can produce a percentage: the
+		// only configured source is `up`, which returns one series per scrape
+		// target, so the line could only ever read "unavailable".
+		require.NotContains(t, body, "Availability")
 	}
 	payload, err := json.Marshal(message)
 	require.NoError(t, err)

@@ -196,7 +196,13 @@ func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []model
 	recovered, after := splitRecoveriesAtPeriodEnd(report, recovered)
 
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s\n%s\n", escapeDiscordMarkdown(r.availabilityLine(availability)), escapeDiscordMarkdown(deterministicDailySummary(incidents)))
+	if line := r.availabilityLine(availability); line != "" {
+		fmt.Fprintf(&sb, "%s\n", escapeDiscordMarkdown(line))
+	}
+	fmt.Fprintf(&sb, "%s\n", escapeDiscordMarkdown(deterministicDailySummary(incidents)))
+	if pattern := digestPatternLine(open, recovered, after); pattern != "" {
+		fmt.Fprintf(&sb, "%s\n", escapeDiscordMarkdown(pattern))
+	}
 
 	// Needs-attention incidents are listed individually: each one is a thing
 	// someone must decide about today. Recovered ones are grouped by condition,
@@ -226,20 +232,169 @@ func (r *Reporter) buildDailyDigestEmbed(report models.Report, incidents []model
 	}
 }
 
+// digestGroup is one condition covering one or more incidents.
+//
+// Grouping key is title plus affected label, so "Ceph OSD High Latency" on
+// `osd.0` and on `osd.2` stay separate conditions while the same condition
+// reopening nine times becomes one row with a count.
+type digestGroup struct {
+	title    string
+	severity string
+	affected []string
+	count    int
+	total    time.Duration
+	earliest time.Time
+	latest   models.Incident
+}
+
+// groupByCondition folds incidents into one entry per condition, preserving
+// first-seen order so callers can sort deliberately.
+func groupByCondition(incidents []models.Incident) ([]string, map[string]*digestGroup) {
+	var order []string
+	groups := make(map[string]*digestGroup)
+	for _, inc := range incidents {
+		key := inc.Title + "\x00" + affectedLabel(inc)
+		g, ok := groups[key]
+		if !ok {
+			g = &digestGroup{
+				title: inc.Title, severity: inc.Severity,
+				affected: inc.AffectedServices, earliest: inc.StartedAt,
+				latest: inc,
+			}
+			groups[key] = g
+			order = append(order, key)
+		}
+		g.count++
+		if severityRank(inc.Severity) > severityRank(g.severity) {
+			g.severity = inc.Severity
+		}
+		if !inc.ResolvedAt.IsZero() {
+			g.total += inc.ResolvedAt.Sub(inc.StartedAt)
+		}
+		if inc.StartedAt.Before(g.earliest) {
+			g.earliest = inc.StartedAt
+		}
+		if inc.StartedAt.After(g.latest.StartedAt) {
+			g.latest = inc
+		}
+	}
+	return order, groups
+}
+
+// sortGroups orders conditions for reading: severity first, then how long the
+// condition actually cost, then name.
+//
+// The recovered list used to preserve input order, which put a critical
+// (`Authentik Worker Absent`, `MySQL Replica I/O Thread Stopped`) between
+// warnings. Severity is the first thing a reader sorts by, so it leads.
+func sortGroups(order []string, groups map[string]*digestGroup) {
+	sort.SliceStable(order, func(i, j int) bool {
+		a, b := groups[order[i]], groups[order[j]]
+		if ra, rb := severityRank(a.severity), severityRank(b.severity); ra != rb {
+			return ra > rb
+		}
+		if a.total != b.total {
+			return a.total > b.total
+		}
+		if a.count != b.count {
+			return a.count > b.count
+		}
+		return a.title < b.title
+	})
+}
+
+// digestLateRecoveries writes conditions that recovered after the reporting
+// period closed, grouped like every other section.
+//
+// It used to print one ungrouped line per incident with no duration: two
+// identical Ceph OSD lines appeared separately, and the reader could not tell
+// whether that was one condition or two.
 func digestLateRecoveries(sb *strings.Builder, incidents []models.Incident, loc *time.Location) {
 	if len(incidents) == 0 {
 		return
 	}
+	order, groups := groupByCondition(incidents)
+	sortGroups(order, groups)
+
 	sb.WriteString("\n**✅ Recovered after the reporting period**\n")
-	for i, inc := range incidents {
+	for i, key := range order {
 		if sb.Len() > discordMaxDescription-200 {
-			fmt.Fprintf(sb, "• _… and %d more incidents_\n", len(incidents)-i)
+			fmt.Fprintf(sb, "• _… and %d more conditions_\n", len(order)-i)
 			return
 		}
-		fmt.Fprintf(sb, "• %s **%s** · %s · %s\n", severityColor(inc.Severity),
-			escapeDiscordMarkdown(inc.Title), escapeDiscordMarkdown(affectedLabel(inc)),
-			inc.ResolvedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
+		g := groups[key]
+		fmt.Fprintf(sb, "• %s **%s**", severityColor(g.severity), escapeDiscordMarkdown(g.title))
+		if affected := strings.Join(g.affected, ", "); affected != "" {
+			fmt.Fprintf(sb, " · %s", escapeDiscordMarkdown(clipSentence(affected, digestObservationLimit)))
+		}
+		// Full date, not clock time: a condition that recovered after the
+		// period closed may have done so the next day, and "01:00 WIB" alone
+		// does not say which day. The clock alone is right for the open section,
+		// where "open since" means today.
+		fmt.Fprintf(sb, " · %s", g.latest.ResolvedAt.In(loc).Format("2006-01-02 15:04:05 MST"))
+		if g.count > 1 {
+			fmt.Fprintf(sb, " ×%d", g.count)
+		}
+		sb.WriteString("\n")
 	}
+}
+
+// digestPatternLine names the conditions that dominated the period.
+//
+// A busy night is usually two chronic problems, not thirty independent ones: in
+// the 2026-12-13 digest, Proxmox Host High Memory and Ceph OSD High Latency
+// accounted for 18 of 38 incidents, and the reader could only discover that by
+// counting bullets. The line is emitted only when a few conditions genuinely
+// dominate, so an ordinary day is not given a sentence stating the obvious.
+func digestPatternLine(open, recovered, after []models.Incident) string {
+	all := make([]models.Incident, 0, len(open)+len(recovered)+len(after))
+	all = append(all, open...)
+	all = append(all, recovered...)
+	all = append(all, after...)
+	if len(all) < 6 {
+		return ""
+	}
+	order, groups := groupByCondition(all)
+	// Dominant means repeated and materially large: at least three occurrences
+	// and at least a fifth of the period's incidents.
+	threshold := len(all) / 5
+	if threshold < 3 {
+		threshold = 3
+	}
+	// Rank by occurrence, not by the severity ordering the sections use. A
+	// chronic condition is often a warning, and scanning the severity-sorted
+	// order would stop before reaching it.
+	type dominant struct {
+		title string
+		count int
+	}
+	var ranked []dominant
+	for _, key := range order {
+		g := groups[key]
+		if g.count >= threshold {
+			ranked = append(ranked, dominant{title: g.title, count: g.count})
+		}
+	}
+	if len(ranked) == 0 {
+		return ""
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].count != ranked[j].count {
+			return ranked[i].count > ranked[j].count
+		}
+		return ranked[i].title < ranked[j].title
+	})
+	if len(ranked) > 3 {
+		ranked = ranked[:3]
+	}
+	parts := make([]string, 0, len(ranked))
+	covered := 0
+	for _, d := range ranked {
+		parts = append(parts, fmt.Sprintf("%s ×%d", d.title, d.count))
+		covered += d.count
+	}
+	return fmt.Sprintf("Dominant conditions: %s — %d of %d incidents.",
+		strings.Join(parts, ", "), covered, len(all))
 }
 
 // digestOpenSection writes incidents that still need attention, grouped by
@@ -260,35 +415,8 @@ func digestOpenSection(sb *strings.Builder, open []models.Incident, evidence map
 		return
 	}
 
-	type group struct {
-		title    string
-		severity string
-		affected []string
-		count    int
-		earliest time.Time
-		latest   models.Incident
-	}
-	var order []string
-	groups := make(map[string]*group)
-
-	for _, inc := range open {
-		key := inc.Title + "\x00" + affectedLabel(inc)
-		g, ok := groups[key]
-		if !ok {
-			g = &group{title: inc.Title, severity: inc.Severity,
-				affected: inc.AffectedServices, earliest: inc.StartedAt,
-				latest: inc}
-			groups[key] = g
-			order = append(order, key)
-		}
-		g.count++
-		if inc.StartedAt.Before(g.earliest) {
-			g.earliest = inc.StartedAt
-		}
-		if inc.StartedAt.After(g.latest.StartedAt) {
-			g.latest = inc
-		}
-	}
+	order, groups := groupByCondition(open)
+	sortGroups(order, groups)
 
 	fmt.Fprintf(sb, "\n**🔴 Needs attention**\n")
 	for i, key := range order {
@@ -312,9 +440,18 @@ func digestOpenSection(sb *strings.Builder, open []models.Incident, evidence map
 	}
 }
 
+// writeDigestTriageLines writes the observation, cause and next check for one
+// open condition.
+//
+// It shares the incident card's judgement about what counts as evidence: alert
+// payload restatements are not a finding (the row above already names the alert
+// and its value), and a zero-valued series explains nothing. Without that
+// filter the digest still printed "Alert payload reported …" and "Root cause
+// unknown. Available observations establish the symptom." as though they were
+// observations.
 func writeDigestTriageLines(sb *strings.Builder, inc models.Incident, evList []models.Evidence) {
 	cause, actions, evidence := triageFindings(evList)
-	for _, finding := range evidence {
+	for _, finding := range readerFacts(evidence, inc) {
 		if finding.Type == "fact" && strings.TrimSpace(finding.Content) != "" {
 			fmt.Fprintf(sb, "  %s%s\n", clipSentence(finding.Content, digestObservationLimit), evidenceSourceSuffix(finding))
 			break
@@ -387,28 +524,24 @@ func digestRecoveredSection(sb *strings.Builder, recovered []models.Incident) {
 		return
 	}
 
-	type group struct {
-		title    string
-		severity string
-		affected []string
-		count    int
-		total    time.Duration
-	}
-	var order []string
-	groups := make(map[string]*group)
-
+	// Monitoring-stack scrape failures are collapsed into one line rather than
+	// given a bullet each.
+	//
+	// A `DatasourceError` means Grafana could not query a datasource, so the
+	// alert is about the observability stack failing, not about a workload. Two
+	// of them cost two of fifteen lines in the 2026-12-13 digest. They stay
+	// visible — a genuinely broken exporter is worth knowing — but as one row.
+	var visible, datasourceErrors []models.Incident
 	for _, inc := range recovered {
-		// Identity is the condition, not the occurrence.
-		key := inc.Title + "\x00" + affectedLabel(inc)
-		g, ok := groups[key]
-		if !ok {
-			g = &group{title: inc.Title, severity: inc.Severity, affected: inc.AffectedServices}
-			groups[key] = g
-			order = append(order, key)
+		if isDatasourceError(inc) {
+			datasourceErrors = append(datasourceErrors, inc)
+			continue
 		}
-		g.count++
-		g.total += inc.ResolvedAt.Sub(inc.StartedAt)
+		visible = append(visible, inc)
 	}
+
+	order, groups := groupByCondition(visible)
+	sortGroups(order, groups)
 
 	fmt.Fprintf(sb, "\n**✅ Recovered**\n")
 	for i, key := range order {
@@ -424,14 +557,28 @@ func digestRecoveredSection(sb *strings.Builder, recovered []models.Incident) {
 			line = fmt.Sprintf("• %s **%s**", severityColor(g.severity), escapeDiscordMarkdown(g.title))
 		}
 		if g.count > 1 {
-			// Average is the honest figure: one long outage and several short
-			// ones are not the same story, and a total would hide that.
+			// Average per occurrence, plus the total the condition actually
+			// cost. The average alone hid whether nine occurrences meant nine
+			// short flaps or most of the day, which is the distinction a reader
+			// is making.
 			avg := (g.total / time.Duration(g.count)).Round(time.Second)
-			fmt.Fprintf(sb, "%s ×%d · ~%s each\n", line, g.count, avg)
+			fmt.Fprintf(sb, "%s ×%d · ~%s each, %s total\n", line, g.count, avg, formatElapsed(g.total))
 		} else {
-			fmt.Fprintf(sb, "%s · %s\n", line, g.total.Round(time.Second))
+			fmt.Fprintf(sb, "%s · %s\n", line, formatElapsed(g.total))
 		}
 	}
+
+	if len(datasourceErrors) > 0 {
+		fmt.Fprintf(sb, "• ⚠️ **Datasource errors** · %d monitoring-stack scrape failures\n",
+			len(datasourceErrors))
+	}
+}
+
+// isDatasourceError reports whether an incident is the monitoring stack failing
+// to reach a datasource rather than a workload problem.
+func isDatasourceError(inc models.Incident) bool {
+	return strings.Contains(strings.ToLower(inc.Title), "datasourceerror") ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(inc.Title)), "datasource error")
 }
 
 // splitByStatus partitions incidents into those still needing attention and

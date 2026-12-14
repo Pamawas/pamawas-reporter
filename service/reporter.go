@@ -1091,7 +1091,16 @@ var prometheusMetricName = regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:]*$")
 
 func (r *Reporter) availabilityLine(availability float64) string {
 	if availability < 0 {
-		return "Availability: unavailable"
+		// No line rather than "Availability: unavailable".
+		//
+		// The line could only ever render as "unavailable", because the only
+		// configured source (AVAILABILITY_METRIC=up) returns one series per
+		// scrape target — 125 of them — and the calculation requires exactly
+		// one. Printing a label whose value is always "unavailable" tells the
+		// reader nothing and costs the most-read line of the digest. The line
+		// returns when a metric that can actually produce a percentage is
+		// configured.
+		return ""
 	}
 	return fmt.Sprintf("Availability (%s): %.2f%%", r.config.AvailabilityMetric, availability)
 }

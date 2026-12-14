@@ -290,3 +290,147 @@ func TestClipSentenceCutsAtWordBoundary(t *testing.T) {
 	short := clipSentence("short cause", 100)
 	require.Equal(t, "short cause", short)
 }
+
+// TestDailyDigestOmitsAnAvailabilityLineItCannotCompute pins the fix for a line
+// that could only ever read "Availability: unavailable".
+//
+// The only configured source is AVAILABILITY_METRIC=up, which is one series per
+// scrape target — 125 in the live cluster — while the calculation requires
+// exactly one series. The label carried no information and occupied the
+// most-read line of the digest.
+func TestDailyDigestOmitsAnAvailabilityLineItCannotCompute(t *testing.T) {
+	r := &Reporter{config: ReporterConfig{AvailabilityMetric: "up"}}
+	if line := r.availabilityLine(-1); line != "" {
+		t.Fatalf("an uncomputable availability must render nothing, got %q", line)
+	}
+	if line := r.availabilityLine(99.95); !strings.Contains(line, "99.95%") {
+		t.Fatalf("a computed availability must still render, got %q", line)
+	}
+}
+
+// TestDailyDigestAgreesWithASingleOpenIncident pins the grammar of the line a
+// reader sees first. The 2026-12-13 digest opened with "1 remain open".
+func TestDailyDigestAgreesWithASingleOpenIncident(t *testing.T) {
+	summary := deterministicDailySummary([]models.Incident{
+		{ID: "a", Status: "open", Severity: "warning"},
+		{ID: "b", Status: "resolved", Severity: "warning"},
+	})
+	require.Contains(t, summary, "1 remains open")
+	require.NotContains(t, summary, "1 remain open")
+}
+
+// TestDailyDigestSortsRecoveredConditionsBySeverity pins the ordering a reader
+// expects. The recovered list preserved input order, which buried criticals
+// (Authentik Worker Absent, MySQL Replica I/O Thread Stopped) between warnings.
+func TestDailyDigestSortsRecoveredConditionsBySeverity(t *testing.T) {
+	now := time.Now()
+	resolved := func(id, title, severity string, mins int) models.Incident {
+		return models.Incident{
+			ID: id, Title: title, Status: "resolved", Severity: severity,
+			AffectedServices: []string{"target"},
+			StartedAt:        now.Add(-time.Duration(mins) * time.Minute), ResolvedAt: now,
+		}
+	}
+	var sb strings.Builder
+	digestRecoveredSection(&sb, []models.Incident{
+		resolved("w1", "Warning Thing", "warning", 60),
+		resolved("c1", "Critical Thing", "critical", 5),
+		resolved("i1", "Info Thing", "info", 1),
+	})
+	out := sb.String()
+	critAt := strings.Index(out, "Critical Thing")
+	warnAt := strings.Index(out, "Warning Thing")
+	infoAt := strings.Index(out, "Info Thing")
+	if critAt < 0 || warnAt < 0 || infoAt < 0 {
+		t.Fatalf("all conditions must appear:\n%s", out)
+	}
+	if !(critAt < warnAt && warnAt < infoAt) {
+		t.Fatalf("recovered conditions must be ordered by severity:\n%s", out)
+	}
+}
+
+// TestDailyDigestCollapsesDatasourceErrors pins the treatment of alerts about
+// the monitoring stack's own scrape failures. Two of them cost two of fifteen
+// lines in the 2026-12-13 digest.
+func TestDailyDigestCollapsesDatasourceErrors(t *testing.T) {
+	now := time.Now()
+	var sb strings.Builder
+	digestRecoveredSection(&sb, []models.Incident{
+		{ID: "d1", Title: "DatasourceError · Kubernetes Host Certificate Metrics Missing",
+			Status: "resolved", Severity: "warning", StartedAt: now.Add(-time.Hour), ResolvedAt: now},
+		{ID: "d2", Title: "DatasourceError · Kubernetes Host Certificate Expired",
+			Status: "resolved", Severity: "critical", StartedAt: now.Add(-time.Hour), ResolvedAt: now},
+		{ID: "r1", Title: "Real Problem", Status: "resolved", Severity: "warning",
+			AffectedServices: []string{"svc"}, StartedAt: now.Add(-time.Minute), ResolvedAt: now},
+	})
+	out := sb.String()
+	require.Contains(t, out, "Real Problem")
+	require.Contains(t, out, "Datasource errors")
+	require.Contains(t, out, "2 monitoring-stack scrape failures")
+	require.NotContains(t, out, "Certificate Expired",
+		"individual datasource failures must not each take a line")
+}
+
+// TestDailyDigestNamesTheDominantConditions pins the line that answers "what
+// actually happened last night".
+//
+// A busy night is usually two chronic problems: in the 2026-12-13 digest,
+// Proxmox Host High Memory and Ceph OSD High Latency were 22 of 52 incidents,
+// discoverable only by counting bullets.
+func TestDailyDigestNamesTheDominantConditions(t *testing.T) {
+	now := time.Now()
+	var incidents []models.Incident
+	for i := 0; i < 11; i++ {
+		incidents = append(incidents, models.Incident{
+			ID: fmt.Sprintf("p%d", i), Title: "Proxmox Host High Memory", Status: "resolved",
+			Severity: "warning", AffectedServices: []string{"proxmox"},
+			StartedAt: now.Add(-time.Hour), ResolvedAt: now,
+		})
+	}
+	for i := 0; i < 11; i++ {
+		incidents = append(incidents, models.Incident{
+			ID: fmt.Sprintf("c%d", i), Title: "Ceph OSD High Latency", Status: "resolved",
+			Severity: "warning", AffectedServices: []string{"ceph"},
+			StartedAt: now.Add(-time.Hour), ResolvedAt: now,
+		})
+	}
+	for i := 0; i < 6; i++ {
+		incidents = append(incidents, models.Incident{
+			ID: fmt.Sprintf("o%d", i), Title: fmt.Sprintf("One Off %d", i), Status: "resolved",
+			Severity: "warning", AffectedServices: []string{"x"},
+			StartedAt: now.Add(-time.Minute), ResolvedAt: now,
+		})
+	}
+
+	open, recovered := splitByStatus(incidents)
+	line := digestPatternLine(open, recovered, nil)
+	require.Contains(t, line, "Proxmox Host High Memory ×11")
+	require.Contains(t, line, "Ceph OSD High Latency ×11")
+	require.Contains(t, line, "22 of 28 incidents")
+	require.NotContains(t, line, "One Off", "one-off conditions are not dominant")
+
+	// An ordinary day is not given a sentence stating the obvious.
+	small := []models.Incident{
+		{ID: "a", Title: "A", Status: "resolved"},
+		{ID: "b", Title: "B", Status: "resolved"},
+	}
+	require.Empty(t, digestPatternLine(nil, small, nil))
+}
+
+// TestDailyDigestGroupsLateRecoveries pins that the section which lost its
+// grouping gets it back. Two separate Ceph OSD lines appeared for one condition.
+func TestDailyDigestGroupsLateRecoveries(t *testing.T) {
+	loc := time.UTC
+	resolvedAt := time.Date(2026, 12, 14, 3, 0, 0, 0, time.UTC)
+	var sb strings.Builder
+	digestLateRecoveries(&sb, []models.Incident{
+		{ID: "a", Title: "Ceph OSD High Latency", Status: "resolved", Severity: "warning",
+			AffectedServices: []string{"ceph"}, ResolvedAt: resolvedAt},
+		{ID: "b", Title: "Ceph OSD High Latency", Status: "resolved", Severity: "warning",
+			AffectedServices: []string{"ceph"}, ResolvedAt: resolvedAt.Add(time.Hour)},
+	}, loc)
+	out := sb.String()
+	require.Equal(t, 1, strings.Count(out, "Ceph OSD High Latency"),
+		"one condition must not take two lines")
+	require.Contains(t, out, "×2")
+}
