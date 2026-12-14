@@ -94,6 +94,11 @@ func main() {
 	// Initialize handlers (fetchers removed - evidence enrichment now in investigator)
 	h := handlers.NewHandler(db, cfg, m)
 
+	// Re-drive report deliveries left pending or retryable by a crash or a
+	// transient outage. Without this, a delivery attempt has no path back to
+	// the sender after its generation-time goroutine returns.
+	h.Reporter().StartDeliveryRetryWorker(0)
+
 	// Create router
 	r := http.NewServeMux()
 

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -35,6 +36,13 @@ const (
 
 	// DefaultTimezone is the default IANA timezone for daily reports
 	DefaultTimezone = "Asia/Jakarta"
+)
+
+// Delivery claim outcomes that are not failures: the attempt belongs to another
+// worker or has already been delivered.
+var (
+	errDeliveryAlreadySent        = errors.New("delivery already completed")
+	errDeliveryAttemptUnavailable = errors.New("delivery attempt not available")
 )
 
 // ReporterConfig holds the configuration for the reporter
@@ -325,8 +333,14 @@ func (r *Reporter) selectDailyIncidents(ctx context.Context, periodStart, period
 	return incidentIDs, inclusionReasons, rows.Err()
 }
 
-// selectInvestigationRuns pins the newest completed full investigation at or
-// before snapshotAt. Verification runs are intentionally excluded.
+// selectInvestigationRuns pins the newest full investigation at or before
+// snapshotAt. Verification runs are intentionally excluded.
+//
+// A run that hit a provider outage is persisted `failed_retryable` (and
+// eventually `failed_terminal`) rather than `completed`, because it is not a
+// finished investigation. Its tool results are still real observations, so it
+// is eligible here: the report shows what was measured and the retry later
+// upgrades the same incident's findings.
 func (r *Reporter) selectInvestigationRuns(ctx context.Context, incidentIDs []string, snapshotAt time.Time) (map[string]string, error) {
 	if len(incidentIDs) == 0 {
 		return make(map[string]string), nil
@@ -337,7 +351,7 @@ func (r *Reporter) selectInvestigationRuns(ctx context.Context, incidentIDs []st
 		FROM investigation_runs
 		WHERE incident_id = ANY($1)
 		  AND run_kind = 'investigation'
-		  AND status = 'completed'
+		  AND status IN ('completed', 'failed_retryable', 'failed_terminal')
 		  AND completed_at <= $2
 		ORDER BY incident_id, completed_at DESC, created_at DESC, id DESC
 	`
@@ -1319,13 +1333,20 @@ func (r *Reporter) deliverChannel(ctx context.Context, report models.Report, cha
 	cb := r.circuitBreakerFor(channel)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		// Circuit breaker: skip if channel is open
+		// Circuit breaker: skip if channel is open.
+		//
+		// This is a deferral, not a delivery failure. The report is intact and
+		// the outage that tripped the breaker is transient, so the attempt goes
+		// back on the retry queue for after the reset window. Marking it
+		// failed_terminal here is what dropped reports during the 2026-12-14
+		// DNS outage.
 		if !cb.Allow() {
 			log.Warn().Str("channel", channel).Str("report_id", report.ID).
-				Msg("Circuit breaker open, skipping delivery attempt")
+				Msg("Circuit breaker open, deferring delivery attempt")
 			r.metrics.DeliveryTotal.WithLabelValues(channel, "circuit_open").Inc()
 			if attemptID, claimErr := r.claimDeliveryAttempt(ctx, report.ID, channel, destinationKey); claimErr == nil {
-				if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusFailedTerminal, attempt, "circuit_open", nil); updateErr != nil {
+				nextAttempt := time.Now().Add(cb.ResetTimeout())
+				if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "circuit_open", &nextAttempt); updateErr != nil {
 					log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status for circuit_open")
 				}
 			}
@@ -1335,6 +1356,11 @@ func (r *Reporter) deliverChannel(ctx context.Context, report models.Report, cha
 		// Claim the delivery attempt
 		attemptID, err := r.claimDeliveryAttempt(ctx, report.ID, channel, destinationKey)
 		if err != nil {
+			// Already sent by another worker, or claimed under a live lease.
+			// That is a normal race, not an error.
+			if isClaimUnavailable(err) {
+				return
+			}
 			log.Error().Err(err).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to claim delivery attempt")
 			return
 		}
@@ -1360,18 +1386,29 @@ func (r *Reporter) deliverChannel(ctx context.Context, report models.Report, cha
 		}
 
 		// Check if error is retryable
-		if r.isRetryableError(err) && attempt < maxAttempts {
+		if r.isRetryableError(err) {
 			cb.OnFailure()
 			r.metrics.DeliveryTotal.WithLabelValues(channel, "retryable").Inc()
-			// Schedule retry
-			delay := baseDelay * time.Duration(attempt)
-			nextAttempt := time.Now().Add(delay)
-			if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "", &nextAttempt); updateErr != nil {
+			if attempt < maxAttempts {
+				// Short in-process retry.
+				delay := baseDelay * time.Duration(attempt)
+				nextAttempt := time.Now().Add(delay)
+				if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, "", &nextAttempt); updateErr != nil {
+					log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
+				}
+				log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).Int("attempt", attempt).Msg("Delivery failed, will retry")
+				time.Sleep(delay)
+				continue
+			}
+			// In-process attempts are spent, but the cause is transient. Leave
+			// the attempt on the retry queue for the delivery worker instead of
+			// dropping a report an outage will accept a few minutes later.
+			nextAttempt := time.Now().Add(time.Minute)
+			if updateErr := r.updateDeliveryAttemptStatus(ctx, attemptID, models.DeliveryStatusRetryable, attempt, r.classifyError(err), &nextAttempt); updateErr != nil {
 				log.Error().Err(updateErr).Str("channel", channel).Str("report_id", report.ID).Msg("Failed to update delivery attempt status")
 			}
-			log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).Int("attempt", attempt).Msg("Delivery failed, will retry")
-			time.Sleep(delay)
-			continue
+			log.Warn().Err(err).Str("channel", channel).Str("report_id", report.ID).Msg("Delivery deferred to retry worker")
+			return
 		}
 
 		// Terminal failure
@@ -1409,21 +1446,32 @@ func (r *Reporter) claimDeliveryAttempt(ctx context.Context, reportID, channel, 
 			SELECT status FROM delivery_attempts WHERE report_id = $1 AND channel = $2 AND destination_key = $3
 		`, reportID, channel, destinationKey).Scan(&status)
 		if err == nil && status == "sent" {
-			return "", fmt.Errorf("delivery already completed")
+			return "", errDeliveryAlreadySent
 		}
-		return "", fmt.Errorf("delivery attempt not available: %w", err)
+		return "", fmt.Errorf("%w: %v", errDeliveryAttemptUnavailable, err)
 	}
 	return attemptID, err
 }
 
-// updateDeliveryAttemptStatus updates the status of a delivery attempt
+// isClaimUnavailable reports whether a failed claim means the attempt is not
+// ours to make: it has already been delivered, or another worker holds it.
+func isClaimUnavailable(err error) bool {
+	return errors.Is(err, errDeliveryAlreadySent) || errors.Is(err, errDeliveryAttemptUnavailable)
+}
+
+// updateDeliveryAttemptStatus updates the status of a delivery attempt.
+//
+// The lease is released for every outcome except 'sending'. Leaving a 5-minute
+// lease on a retryable row made it invisible to the retry sweep until the lease
+// expired, so a 10-second back-off actually waited five minutes.
 func (r *Reporter) updateDeliveryAttemptStatus(ctx context.Context, attemptID, status string, attempts int, safeErrorCode string, nextAttemptAt *time.Time) error {
 	query := `
 		UPDATE delivery_attempts
 		SET status = $1,
-		    attempts = $2,
+		    attempts = GREATEST(attempts, $2),
 		    safe_error_code = $3,
 		    next_attempt_at = $4,
+		    lease_expires_at = CASE WHEN $1 = 'sending' THEN now() + interval '5 minutes' ELSE NULL END,
 		    updated_at = now()
 		WHERE id = $5
 	`
@@ -1509,13 +1557,42 @@ func (r *Reporter) updateReportRequestStatus(ctx context.Context, requestID, sta
 	return err
 }
 
-// isRetryableError determines if an error is retryable
+// isRetryableError determines if an error is retryable.
+//
+// Transport failures are classified by type, not by message. A cluster DNS
+// outage surfaces as a *url.Error wrapping a *net.DNSError whose text is
+// "server misbehaving" or "i/o timeout" — neither matched the old substring
+// list, so a recoverable outage was marked terminal on the first attempt and
+// the report was lost. Any net.Error (DNS, dial, reset, timeout) is transient
+// from the reporter's point of view and belongs on the retry path.
 func (r *Reporter) isRetryableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	errStr := strings.ToLower(err.Error())
 	// Network errors, timeouts, 429, 5xx are retryable
 	return strings.Contains(errStr, "timeout") ||
 		strings.Contains(errStr, "connection") ||
 		strings.Contains(errStr, "network") ||
+		strings.Contains(errStr, "dial tcp") ||
+		strings.Contains(errStr, "lookup ") ||
+		strings.Contains(errStr, "server misbehaving") ||
+		strings.Contains(errStr, "no such host") ||
+		strings.Contains(errStr, "temporary failure in name resolution") ||
+		strings.Contains(errStr, "reset by peer") ||
 		strings.Contains(errStr, "502") ||
 		strings.Contains(errStr, "503") ||
 		strings.Contains(errStr, "504") ||
@@ -1524,6 +1601,10 @@ func (r *Reporter) isRetryableError(err error) bool {
 
 // classifyError classifies an error into a safe error code
 func (r *Reporter) classifyError(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns_failure"
+	}
 	errStr := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(errStr, "timeout"):
@@ -2470,6 +2551,132 @@ func (r *Reporter) RecoverStalledDeliveries(ctx context.Context) (int, error) {
 	}
 	return int(count), nil
 }
+
+const (
+	// deliveryRetryBatchSize bounds how many reports one sweep re-drives.
+	deliveryRetryBatchSize = 25
+	// maxDeliveryAttempts caps re-delivery so an unreachable webhook cannot
+	// retry forever. It counts individual claims, and each delivery cycle makes
+	// up to three, so this is roughly six cycles spread over ~10 minutes.
+	maxDeliveryAttempts = 20
+	// defaultDeliveryRetryInterval is how often pending and retryable attempts
+	// are re-driven.
+	defaultDeliveryRetryInterval = 45 * time.Second
+)
+
+// StartDeliveryRetryWorker re-drives delivery attempts that are still pending
+// or retryable.
+//
+// Delivery is otherwise a fire-and-forget goroutine started when a report is
+// generated: if the process dies mid-send, or every in-process retry meets a
+// transient outage, the attempt is left pending and nothing ever reads it
+// again. A retryable status only helps if something comes back for it; this is
+// that something.
+func (r *Reporter) StartDeliveryRetryWorker(interval time.Duration) {
+	if interval <= 0 {
+		interval = defaultDeliveryRetryInterval
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case <-ticker.C:
+				if n, err := r.RetryDueDeliveries(r.ctx); err != nil {
+					log.Error().Err(err).Msg("Delivery retry sweep failed")
+				} else if n > 0 {
+					log.Info().Int("reports", n).Msg("Re-drove due report deliveries")
+				}
+			}
+		}
+	}()
+}
+
+// RetryDueDeliveries re-sends reports whose delivery attempts are due. It
+// returns the number of reports it attempted.
+func (r *Reporter) RetryDueDeliveries(ctx context.Context) (int, error) {
+	// Reclaim leases abandoned mid-send before looking for due work.
+	if _, err := r.RecoverStalledDeliveries(ctx); err != nil {
+		return 0, err
+	}
+
+	// Retire attempts that have used the whole budget so a permanently
+	// unreachable webhook does not stay queued forever.
+	if _, err := r.db.ExecContext(ctx, `
+		UPDATE delivery_attempts
+		SET status = 'failed_terminal',
+		    safe_error_code = 'retry_budget_exhausted',
+		    next_attempt_at = NULL,
+		    updated_at = now()
+		WHERE status IN ('pending', 'retryable')
+		  AND attempts >= $1
+	`, maxDeliveryAttempts); err != nil {
+		return 0, err
+	}
+
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT DISTINCT report_id
+		FROM delivery_attempts
+		WHERE status IN ('pending', 'retryable')
+		  AND attempts < $1
+		  AND (next_attempt_at IS NULL OR next_attempt_at <= now())
+		  AND (lease_expires_at IS NULL OR lease_expires_at < now())
+		LIMIT $2
+	`, maxDeliveryAttempts, deliveryRetryBatchSize)
+	if err != nil {
+		return 0, err
+	}
+	var reportIDs []string
+	for rows.Next() {
+		var id string
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			_ = rows.Close()
+			return 0, scanErr
+		}
+		reportIDs = append(reportIDs, id)
+	}
+	if closeErr := rows.Close(); closeErr != nil {
+		return 0, closeErr
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	for _, reportID := range reportIDs {
+		report, loadErr := r.loadReportForDelivery(ctx, reportID)
+		if loadErr != nil {
+			log.Error().Err(loadErr).Str("report_id", reportID).Msg("Failed to load report for re-delivery")
+			continue
+		}
+		r.deliverReport(ctx, report)
+	}
+	return len(reportIDs), nil
+}
+
+// loadReportForDelivery reads a stored report back into the model the senders
+// expect, including the payload that was rendered when it was generated.
+func (r *Reporter) loadReportForDelivery(ctx context.Context, reportID string) (models.Report, error) {
+	var report models.Report
+	var payload []byte
+	err := r.db.QueryRowContext(ctx, `
+		SELECT id, request_id, report_type, period_start, period_end, timezone,
+		       template_version, content, COALESCE(discord_payload::text, ''),
+		       generated_at, status, created_at
+		FROM reports WHERE id = $1
+	`, reportID).Scan(
+		&report.ID, &report.RequestID, &report.ReportType, &report.PeriodStart,
+		&report.PeriodEnd, &report.Timezone, &report.TemplateVersion, &report.Content,
+		&payload, &report.GeneratedAt, &report.Status, &report.CreatedAt,
+	)
+	if err != nil {
+		return report, err
+	}
+	report.DiscordPayload = payload
+	return report, nil
+}
+
 func (r *Reporter) StartTime() time.Time {
 	return r.startTime
 }

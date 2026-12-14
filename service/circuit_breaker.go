@@ -92,6 +92,12 @@ func (cb *CircuitBreaker) State() CircuitState {
 	return cb.state
 }
 
+// ResetTimeout is how long the breaker stays open before a trial call. Deferred
+// delivery attempts use it to choose their next_attempt_at.
+func (cb *CircuitBreaker) ResetTimeout() time.Duration {
+	return cb.timeout
+}
+
 // Failures returns the current consecutive failure count.
 func (cb *CircuitBreaker) Failures() int {
 	cb.mu.Lock()

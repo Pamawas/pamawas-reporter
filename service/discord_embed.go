@@ -1202,7 +1202,16 @@ func writeCauseBlock(sb *strings.Builder, cause *models.Evidence) {
 	case cause == nil:
 		sb.WriteString("**Cause not established** · The investigation recorded no causal finding.\n")
 	case cause.Type == "unknown":
-		fmt.Fprintf(sb, "**Cause not established** · %s\n", clipSentence(cause.Content, cardEvidenceLimit))
+		// The investigator's fallback verdict is the fixed sentence
+		// "Root cause unknown." — the heading already says exactly that, so
+		// printing it again is the boilerplate this block exists to remove.
+		// Any other unknown content names a specific limitation (provider
+		// unavailable, no observations) and is worth showing.
+		if reason := causeUnknownReason(cause.Content); reason != "" {
+			fmt.Fprintf(sb, "**Cause not established** · %s\n", clipSentence(reason, cardEvidenceLimit))
+		} else {
+			sb.WriteString("**Cause not established**\n")
+		}
 	case cause.Type == "hypothesis":
 		fmt.Fprintf(sb, "**Possible cause** _(unconfirmed, %.0f%% confidence)_\n%s%s\n",
 			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
@@ -1210,6 +1219,18 @@ func writeCauseBlock(sb *strings.Builder, cause *models.Evidence) {
 		fmt.Fprintf(sb, "**Likely cause** _(%.0f%% confidence)_\n%s%s\n",
 			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
 	}
+}
+
+// causeUnknownReason returns unknown-verdict content only when it adds
+// information beyond "there is no cause".
+func causeUnknownReason(content string) string {
+	trimmed := strings.TrimSpace(content)
+	trimmed = strings.TrimPrefix(trimmed, "Root cause unknown.")
+	trimmed = strings.TrimSpace(trimmed)
+	if trimmed == "" || strings.EqualFold(trimmed, "Root cause unknown") {
+		return ""
+	}
+	return trimmed
 }
 
 // readerFacts turns the raw fact list into what is worth rendering.
