@@ -387,7 +387,7 @@ func TestPartialInvestigationCardShowsCauseAssessmentAndActions(t *testing.T) {
 		{ID: "cause", Type: "unknown", Content: "Root cause is unconfirmed.", Source: "system", SourceDetail: "causal-verdict enforcement"},
 		{ID: "action", Type: "recommendation", Content: "Inspect the changing workload", Source: "system", Confidence: 1},
 	})
-	causeAt := strings.Index(embed.Description, "What is not established")
+	causeAt := strings.Index(embed.Description, "Cause not established")
 	actionAt := strings.Index(embed.Description, "Next check")
 	observationAt := strings.Index(embed.Description, "What we know")
 	if observationAt < 0 || causeAt <= observationAt || actionAt <= causeAt {
@@ -410,7 +410,7 @@ func TestSourceGapIsNotRenderedAsSupportingEvidence(t *testing.T) {
 	})
 
 	supportAt := strings.Index(embed.Description, "What we know")
-	gapAt := strings.Index(embed.Description, "What is not established")
+	gapAt := strings.Index(embed.Description, "Evidence gap")
 	if supportAt < 0 || gapAt <= supportAt {
 		t.Fatalf("supporting evidence and gaps must be separate sections: %s", embed.Description)
 	}
@@ -633,8 +633,14 @@ func TestReportCardsNameTheirReport(t *testing.T) {
 	}
 
 	high := buildIncidentEmbed(models.Report{ReportType: "high_severity", Timezone: "UTC"}, inc, nil, "newly_started")
-	if !strings.HasPrefix(high.Title, "🚨 Incident Report") {
-		t.Errorf("immediate card must name its report, got %q", high.Title)
+	// An immediate card leads with the condition. Every immediate card is an
+	// incident report, so the prefix distinguished nothing across the stored
+	// corpus; the message-level summary card already names the report.
+	if strings.HasPrefix(high.Title, "🚨 Incident Report") {
+		t.Errorf("immediate card should lead with the condition, got %q", high.Title)
+	}
+	if !strings.HasPrefix(high.Title, "CPU") {
+		t.Errorf("immediate card title must lead with the condition, got %q", high.Title)
 	}
 }
 
@@ -1138,14 +1144,26 @@ func TestIncidentCardCarriesSourceAlertContext(t *testing.T) {
 		"PostgreSQL slow query on postgres-0/postgres",
 		"PostgreSQL query averaged more than 1 second",
 		"1.831 seconds/query",
-		"domain=database",
 	} {
 		if !strings.Contains(embed.Description, want) {
 			t.Errorf("incident card missing %q:\n%s", want, embed.Description)
 		}
 	}
-	if !strings.Contains(embed.Description, "[Open alert source]") {
-		t.Errorf("incident card missing source link:\n%s", embed.Description)
+	// Labels and links are fields, not description text: a hyperlink inside a
+	// description is clipped by the renderer and arrives as half a URL, which
+	// is how 35 of 101 stored cards came to hold a broken Silence link.
+	fields := map[string]string{}
+	for _, field := range embed.Fields {
+		fields[field.Name] = field.Value
+	}
+	if !strings.Contains(fields["Context"], "domain=database") {
+		t.Errorf("incident card missing source labels in Context field: %q", fields["Context"])
+	}
+	if !strings.Contains(fields["Links"], "[Open alert source]") {
+		t.Errorf("incident card missing source link in Links field: %q", fields["Links"])
+	}
+	if strings.Contains(embed.Description, "[Open alert source]") {
+		t.Errorf("a hyperlink must not sit in the description, where clipping breaks it:\n%s", embed.Description)
 	}
 }
 
@@ -1376,11 +1394,253 @@ func TestIncidentCardWithoutFindingsUsesSourceObservationAndNextCheck(t *testing
 	}
 	card := buildIncidentEmbed(models.Report{}, inc, nil, "")
 	for _, want := range []string{
-		"What we know", "reason=OOMKilled", "What is not established", "Investigation incomplete",
+		"What we know", "reason=OOMKilled", "Cause not established", "Investigation incomplete",
 		"Next check", "jobs/worker/runner at the incident onset",
 	} {
 		if !strings.Contains(card.Description, want) {
 			t.Errorf("card missing %q:\n%s", want, card.Description)
 		}
+	}
+}
+
+// TestCardNeverContainsAClippedLink pins the defect that appeared in 35 of the
+// 101 stored Discord payloads: the alert-context block was assembled and then
+// clipped at 700 runes, which cut the silence URL mid-query-string and left
+// Discord rendering the remainder as literal `%3D`-filled text.
+//
+// The card cannot be clipped inside a link now, because no link is in the
+// description: both actions are a field value.
+func TestCardNeverContainsAClippedLink(t *testing.T) {
+	longSilence := "https://grafana.example/alerting/silence/new?alertmanager=grafana" +
+		strings.Repeat("&matcher=key%3Dvalue", 40) + "&orgId=1"
+	inc := models.Incident{
+		ID: "inc_link", Title: "Cloudflare Tunnel Request Errors", Status: "open",
+		Severity: "warning", Target: "10.41.34.33:2000", StartedAt: time.Now().Add(-4 * time.Minute),
+		AlertSummary:     strings.Repeat("Cloudflare tunnel request errors on a long pod name ", 8),
+		AlertDescription: strings.Repeat("Cloudflared has recorded more than 5 tunnel request errors. ", 8),
+		AlertValue:       "6 errors/5m",
+		AlertSourceURL:   "https://grafana.example/alerting/grafana/cloudflared_request_errors_high/view?orgId=1",
+		AlertSilenceURL:  longSilence,
+		AlertLabels:      map[string]string{"pod": "homelab-tunnel-ygnv-869f8fb8fd-fr7n7", "domain": "applications"},
+	}
+
+	card := buildIncidentEmbed(models.Report{ReportType: "high_severity", Timezone: "UTC"}, inc, nil, "newly_started")
+
+	// Every markdown link in the description must have a closing paren on the
+	// same line. A link that does not is one Discord will print literally.
+	for _, line := range strings.Split(card.Description, "\n") {
+		depth := 0
+		for i := 0; i < len(line); i++ {
+			switch line[i] {
+			case '[':
+				depth++
+			case ']':
+				if depth > 0 {
+					depth--
+				}
+			}
+		}
+		if open := strings.Count(line, "]("); open > 0 && strings.Count(line, ")") < open {
+			t.Errorf("description contains an unclosed markdown link: %q", line)
+		}
+	}
+	if strings.Contains(card.Description, "…") && strings.Contains(card.Description, "](") {
+		t.Errorf("a link was present in a clipped description:\n%s", card.Description)
+	}
+
+	// The links themselves survive intact in their own field. A link is either
+	// admitted whole or omitted: the long silence URL in this case exceeds the
+	// field budget, so the short source link must still be there and the
+	// silence link must not appear half-written.
+	var links string
+	for _, f := range card.Fields {
+		if f.Name == "Links" {
+			links = f.Value
+		}
+	}
+	if !strings.Contains(links, "](") {
+		t.Fatalf("expected at least the source link in the Links field, got %q", links)
+	}
+	if strings.Contains(links, "[Silence](") && !strings.Contains(links, longSilence+")") {
+		t.Errorf("silence link was admitted but clipped; it must be whole or absent:\n%s", links)
+	}
+	// Whatever links are present must be complete: every "](" needs its ")".
+	if o := strings.Count(links, "]("); strings.Count(links, ")") < o {
+		t.Errorf("Links field contains an unclosed link:\n%s", links)
+	}
+}
+
+// TestShortSilenceLinkIsKeptWhole is the counterpart: a silence URL that fits
+// the field budget must still be delivered, not dropped defensively.
+func TestShortSilenceLinkIsKeptWhole(t *testing.T) {
+	silence := "https://grafana.example/alerting/silence/new?matcher=alertname%3DNodeDown&orgId=1"
+	inc := models.Incident{
+		ID: "inc_short", Title: "Node Down", Status: "open", Severity: "critical",
+		Target: "armbian-1", StartedAt: time.Now().Add(-2 * time.Minute),
+		AlertSourceURL:  "https://grafana.example/alerting/grafana/node_down/view?orgId=1",
+		AlertSilenceURL: silence,
+	}
+	card := buildIncidentEmbed(models.Report{ReportType: "high_severity", Timezone: "UTC"}, inc, nil, "newly_started")
+	var links string
+	for _, f := range card.Fields {
+		if f.Name == "Links" {
+			links = f.Value
+		}
+	}
+	if !strings.Contains(links, "[Silence]("+silence+")") {
+		t.Errorf("a silence link that fits must be delivered whole, got:\n%s", links)
+	}
+}
+
+// TestSupportingEvidenceIsCappedAndDeduplicated pins the evidence budget.
+//
+// Across the stored corpus 50% of every card was evidence and 14% of cards
+// carried an exact duplicate, because the same series is re-queried through
+// several windows. The card shows a few distinct observations; the rest stays
+// on /api/v1/incidents/{id}/findings.
+func TestSupportingEvidenceIsCappedAndDeduplicated(t *testing.T) {
+	evList := []models.Evidence{
+		{ID: "f1", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Pve memory usage as a share of pve memory size (instance=10.1.1.3) peaked at 92.13% at 10:43:40 WIB; the last queried value was 92.12% at 10:44:40 WIB."},
+		{ID: "f2", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Pve memory usage as a share of pve memory size (instance=10.1.1.3) peaked at 92.13% at 10:43:40 WIB; the last queried value was 92.12% at 10:44:40 WIB."},
+		{ID: "f3", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Pve memory usage as a share of pve memory size (instance=10.1.1.3) peaked at 92.13% at 10:43:52 WIB; the last queried value was 92.12% at 10:44:52 WIB."},
+		{ID: "f4", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Node load average peaked at 0 at 10:43:40 WIB; the last queried value was 0 at 10:44:40 WIB."},
+		{ID: "f5", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Node disk latency peaked at 410 ms at 10:43:40 WIB; the last queried value was 380 ms at 10:44:40 WIB."},
+		{ID: "f6", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Node swap in use peaked at 2.4 GiB at 10:43:40 WIB; the last queried value was 2.4 GiB at 10:44:40 WIB."},
+		{ID: "f7", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Node iowait peaked at 14.2% at 10:43:40 WIB; the last queried value was 13.9% at 10:44:40 WIB."},
+		{ID: "f8", Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Node conntrack entries peaked at 51,220 at 10:43:40 WIB; the last queried value was 51,208 at 10:44:40 WIB."},
+	}
+
+	out := formatIncidentFindings(models.Incident{Title: "Proxmox Host High Memory"}, evList)
+
+	capLine := strings.Index(out, "**Supporting evidence**")
+	if capLine < 0 {
+		t.Fatalf("expected a supporting evidence section:\n%s", out)
+	}
+	bullets := 0
+	for _, line := range strings.Split(out[capLine:], "\n") {
+		if strings.HasPrefix(line, "• ") {
+			bullets++
+		}
+	}
+	if bullets > cardSupportingLimit {
+		t.Errorf("evidence not capped: %d bullets rendered, limit is %d:\n%s", bullets, cardSupportingLimit, out)
+	}
+	if strings.Count(out, "Pve memory usage as a share of pve memory size") > 1 {
+		t.Errorf("the same series was rendered more than once:\n%s", out)
+	}
+	if strings.Contains(out, "peaked at 0 ") {
+		t.Errorf("a zero-valued series was rendered as evidence:\n%s", out)
+	}
+}
+
+// TestAlertRestatementsAreNotRenderedAsEvidence pins the largest single source
+// of card text: the alert's own summary, value and firing state, previously
+// reprinted as facts beneath a block that already showed them.
+func TestAlertRestatementsAreNotRenderedAsEvidence(t *testing.T) {
+	inc := models.Incident{
+		Title: "Cloudflare Tunnel Request Errors", Target: "10.41.34.33:2000",
+		AlertSummary: "Cloudflare tunnel request errors on homelab-tunnel-ygnv",
+		AlertValue:   "6 errors/5m",
+	}
+	evList := []models.Evidence{
+		{Type: "fact", Source: "alert", SourceDetail: "alert events: evt_1",
+			Content: "Alert payload reported Cloudflare Tunnel Request Errors at 6 errors/5m when firing at 01:26:10 WIB."},
+		{Type: "fact", Source: "alert", SourceDetail: "condition evaluator=alerts/managed_rule",
+			Content: "The authoritative alert source reports the exact condition instance as firing at 2026-12-14 01:27:59 WIB."},
+		{Type: "fact", Source: "prometheus", Confidence: 1,
+			Content: "Cloudflared tunnel request errors peaked at 0.02 per second at 01:26:10 WIB."},
+	}
+
+	out := formatIncidentFindings(inc, evList)
+
+	if strings.Contains(out, "Alert payload reported") {
+		t.Errorf("alert payload restatement rendered as a finding:\n%s", out)
+	}
+	if strings.Contains(out, "The authoritative alert source reports") {
+		t.Errorf("condition-evaluator restatement rendered as a finding:\n%s", out)
+	}
+	if !strings.Contains(out, "Cloudflared tunnel request errors") {
+		t.Errorf("the actual observation was dropped:\n%s", out)
+	}
+}
+
+// TestCauseVerdictIsNeverAFixedSentence pins that the verdict carries either a
+// conclusion or a plain statement that there is none.
+//
+// The previous card printed "The proposed mechanism still needs confirmation."
+// on 32% of stored cards and "Root cause unknown. Available observations
+// establish the symptom." on 65%. A fixed sentence in the verdict slot reads as
+// a finding and is not one.
+func TestCauseVerdictIsNeverAFixedSentence(t *testing.T) {
+	cases := []struct {
+		name     string
+		evidence []models.Evidence
+		want     []string
+	}{
+		{
+			name:     "no evidence",
+			evidence: nil,
+			want:     []string{"Cause not established"},
+		},
+		{
+			name:     "likely cause carries confidence",
+			evidence: []models.Evidence{{Type: "likely_cause", Content: "Upstream closed the connection", Source: "llm", Confidence: 0.75}},
+			want:     []string{"Likely cause", "75% confidence", "Upstream closed the connection"},
+		},
+		{
+			name:     "hypothesis is labelled unconfirmed",
+			evidence: []models.Evidence{{Type: "hypothesis", Content: "Storage contention", Source: "llm", Confidence: 0.35}},
+			want:     []string{"Possible cause", "unconfirmed", "35% confidence"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := formatIncidentFindings(models.Incident{Title: "Ceph OSD High Latency"}, tc.evidence)
+			for _, banned := range []string{
+				"The proposed mechanism still needs confirmation.",
+				"The causal mechanism is unestablished.",
+				"What is not established",
+			} {
+				if strings.Contains(out, banned) {
+					t.Errorf("boilerplate verdict %q survived:\n%s", banned, out)
+				}
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("verdict missing %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+}
+
+// TestClockStrippingKeepsGenuinelyDifferentObservations guards the dedupe key:
+// it must collapse re-queries of one series without merging two observations
+// that measured different things.
+func TestClockStrippingKeepsGenuinelyDifferentObservations(t *testing.T) {
+	same := observationKey("up=0 at 01:21:10 WIB; 3 of 5 samples failed")
+	sameWindow := observationKey("up=0 at 01:28:47 WIB; 3 of 5 samples failed")
+	if same != sameWindow {
+		t.Errorf("the same observation through two windows must compare equal:\n  %q\n  %q", same, sameWindow)
+	}
+
+	different := observationKey("up=0 at 01:21:10 WIB; 4 of 5 samples failed")
+	if same == different {
+		t.Errorf("observations with different counts must not collapse: %q", same)
+	}
+
+	distinctValues := observationKey("latency peaked at 410 ms at 10:43:40 WIB")
+	otherValues := observationKey("latency peaked at 380 ms at 10:43:40 WIB")
+	if distinctValues == otherValues {
+		t.Errorf("observations with different values must not collapse: %q", distinctValues)
 	}
 }

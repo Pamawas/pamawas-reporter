@@ -47,14 +47,40 @@ const (
 	digestActionLimit      = 140
 	digestObservationLimit = 140
 
-	// Per-item limits on a single-incident card. Generous, because this card is
-	// the one place a reader expects detail — but bounded, because one runaway
+	// Per-item limits on a single-incident card. Bounded because one runaway
 	// finding (a 6KB block of model working notes) would consume the whole
 	// 4096-character description and truncate every finding after it. The full
 	// text is never lost: it is served by /api/v1/incidents/{id}/findings.
-	cardCauseLimit    = 900
-	cardActionLimit   = 400
-	cardEvidenceLimit = 500
+	//
+	// These are deliberately small. Across the stored corpus the evidence block
+	// was 50% of every card and the verdict 2%; the card is read on a phone,
+	// mid-incident, and exists to say what broke and what to do about it. Two
+	// lines per observation and three observations is the budget.
+	cardCauseLimit    = 600
+	cardActionLimit   = 300
+	cardEvidenceLimit = 220
+
+	// cardSupportingLimit caps how many observations reach the card. Everything
+	// past it stays in the stored evidence and on the findings endpoint.
+	cardSupportingLimit = 3
+
+	// Alert-annotation limits. The description used to be assembled and then
+	// clipped at 700 runes, which cut the source and silence links mid-URL and
+	// left Discord rendering the remainder as literal text. Each part is now
+	// clipped on its own, before anything is joined, and links live in a field
+	// that Discord clips for us.
+	cardAlertSummaryLimit     = 180
+	cardAlertDescriptionLimit = 240
+
+	// Context and Links are full-width fields. Discord's per-field limit is
+	// 1024, but a field is also the only place a hyperlink survives clipping,
+	// so the two share a deliberate ceiling rather than the maximum.
+	cardContextFieldLimit = 300
+
+	// cardLinksFieldLimit is the budget the two action links share. A link is
+	// admitted whole or dropped; this value only decides whether the long
+	// silence URL fits beside the short source link.
+	cardLinksFieldLimit = 950
 )
 
 // Discord embed colors (colored bar down the left edge).
@@ -452,9 +478,10 @@ func (r *Reporter) buildSingleIncidentEmbed(report models.Report, inc models.Inc
 	embed.Description = truncateRunes(headline+"\n"+embed.Description, discordMaxDescription)
 	// The headline above already states what is affected, how severe it is and
 	// how long it has been down, so those fields would repeat it in a second
-	// block below the findings. Keep only what the headline cannot carry:
-	// concrete target entity, exact timestamps and the incident ID.
-	embed.Fields = onlyFields(embed.Fields, "Target", "Started", "Latest event", "Resolved", "Downtime", "Incident ID")
+	// block below the findings. Keep what the headline cannot carry: concrete
+	// target entity, exact timestamps, the incident ID, the source labels and
+	// the two action links.
+	embed.Fields = onlyFields(embed.Fields, "Target", "Started", "Latest event", "Resolved", "Downtime", "Incident ID", "Context", "Links")
 	embed.Footer = reportFooter(report)
 	embed.Timestamp = report.GeneratedAt.UTC().Format(time.RFC3339)
 	return embed
@@ -693,50 +720,86 @@ func reportFooter(report models.Report) *discordEmbedFooter {
 	}
 }
 
-// incidentAlertContextBlock renders the source alert's annotations for a
-// report card. The report's findings explain the cause; this block preserves
-// what the rule itself reported, which is the only context available when the
-// investigation is incomplete or still running.
+// incidentAlertContextBlock renders what the source rule itself reported: its
+// summary, its description, and the measured value. This is the lead of the
+// card, and it is three short lines by design.
+//
+// It deliberately carries no labels and no links. Labels are source plumbing a
+// reader triaging an incident does not act on, and both links are hyperlinks:
+// hyperlinks cannot be clipped, and this block used to be clipped after
+// assembly, which cut the source and silence URLs mid-query-string and left
+// Discord rendering the remainder as literal `%3D`-filled text. The labels and
+// links now render as their own fields (see buildIncidentEmbed), where Discord
+// clips them safely.
+//
+// Each part is clipped individually so the caller can still clip the whole
+// block without cutting anything that is not plain prose.
 func incidentAlertContextBlock(inc models.Incident) string {
-	var sb strings.Builder
+	var lines []string
 	if summary := strings.TrimSpace(inc.AlertSummary); summary != "" {
-		sb.WriteString("**" + escapeDiscordMarkdown(summary) + "**")
+		lines = append(lines, "**"+escapeDiscordMarkdown(clipSentence(summary, cardAlertSummaryLimit))+"**")
 	}
 	if description := strings.TrimSpace(inc.AlertDescription); description != "" {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(escapeDiscordMarkdown(description))
+		lines = append(lines, escapeDiscordMarkdown(clipSentence(description, cardAlertDescriptionLimit)))
 	}
 	if value := strings.TrimSpace(inc.AlertValue); value != "" {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString("**Value:** " + escapeDiscordMarkdown(value))
+		lines = append(lines, "**Value:** "+escapeDiscordMarkdown(clipSentence(value, cardAlertSummaryLimit)))
 	}
-	subject := alertSubject{Target: inc.Target, Labels: inc.AlertLabels}
-	if labels := subject.contextLabelLine(); labels != "" {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(labels)
-	}
-	if links := subject.linksLineFor(inc.AlertSourceURL, inc.AlertSilenceURL); links != "" {
-		if sb.Len() > 0 {
-			sb.WriteString("\n")
-		}
-		sb.WriteString(links)
-	}
-	return sb.String()
+	return strings.Join(lines, "\n")
 }
 
-// linksLineFor is linksLine with explicit URLs, for models that are not an
-// alertSubject (report incidents).
-func (s alertSubject) linksLineFor(sourceURL, silenceURL string) string {
-	copy := s
-	copy.SourceURL = sourceURL
-	copy.SilenceURL = silenceURL
-	return copy.linksLine()
+// incidentContextField renders the alert's subject labels as one full-width
+// field value, or "" when there is nothing to show.
+func incidentContextField(inc models.Incident) string {
+	subject := alertSubject{Target: inc.Target, Labels: inc.AlertLabels}
+	labels := subject.contextLabelLine()
+	if labels == "" {
+		return ""
+	}
+	return truncateRunes(labels, cardContextFieldLimit)
+}
+
+// incidentLinksField renders the source and silence actions as one full-width
+// field value, or "" when the source supplied no usable URL.
+//
+// The silence URL is built by Grafana with one matcher per alert label and can
+// run to hundreds of characters. Every link is therefore admitted whole or not
+// at all: a link clipped mid-query-string is worse than an absent one, because
+// Discord prints the remainder as literal text and the whole line reads as
+// corruption. The source link is short and goes first; the longer silence link
+// is included only when it fits the budget.
+func incidentLinksField(inc models.Incident) string {
+	subject := alertSubject{Target: inc.Target, Labels: inc.AlertLabels}
+	var parts []string
+	used := 0
+	const joiner = " · "
+	for _, link := range []string{
+		subject.singleLink("[Open alert source]", inc.AlertSourceURL),
+		subject.singleLink("[Silence]", inc.AlertSilenceURL),
+	} {
+		if link == "" {
+			continue
+		}
+		added := len(link)
+		if len(parts) > 0 {
+			added += len(joiner)
+		}
+		if used+added > cardLinksFieldLimit {
+			continue
+		}
+		parts = append(parts, link)
+		used += added
+	}
+	return strings.Join(parts, joiner)
+}
+
+// singleLink renders one markdown link, or "" when the URL is unusable.
+func (s alertSubject) singleLink(label, rawURL string) string {
+	link := safeLink(rawURL)
+	if link == "" {
+		return ""
+	}
+	return label + "(" + link + ")"
 }
 
 // buildIncidentEmbed renders one incident as a bordered card: colored left bar,
@@ -744,13 +807,16 @@ func (s alertSubject) linksLineFor(sourceURL, silenceURL string) string {
 func buildIncidentEmbed(report models.Report, inc models.Incident, evList []models.Evidence, inclusionReason string) discordEmbed {
 	loc := loadLocation(report.Timezone)
 
-	// The report name leads the title. A bare "✅ RAM" was indistinguishable
-	// from an immediate alert card, which made a daily report containing a
-	// `warning` incident look like a warning alert that had bypassed the
-	// HIGH_SEVERITY_THRESHOLD gate. The gate was working; the card just never
-	// said where it came from. Status stays in the Status field and the bar
-	// colour, so the title is free to carry provenance.
-	title := fmt.Sprintf("%s · %s", reportLabel(report), escapeDiscordMarkdown(inc.Title))
+	// The condition leads the title, not the report name. The report name was
+	// on every one of the 99 immediate cards in the stored corpus and
+	// distinguished nothing: those cards are always immediate incident reports,
+	// and the report they belong to is already named on the message-level
+	// summary card and the digest. Daily report cards keep the prefix, because
+	// there it does distinguish a summary card from an alert card.
+	title := escapeDiscordMarkdown(inc.Title)
+	if report.ReportType == "daily" {
+		title = fmt.Sprintf("%s · %s", reportLabel(report), escapeDiscordMarkdown(inc.Title))
+	}
 	if inc.Target != "" {
 		title += " • " + escapeDiscordMarkdown(inc.Target)
 	}
@@ -799,6 +865,20 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 	}
 	fields = append(fields, discordEmbedField{Name: "Incident ID", Value: fmt.Sprintf("`%s`", inc.ID), Inline: false})
 
+	// Source labels and hyperlinks are fields, not description text.
+	//
+	// Both are things Discord clips for us: a field value is truncated by the
+	// client at the limit, whereas a URL embedded in a description and cut by
+	// the renderer arrives as half a query string in literal text. They were in
+	// the description before, which is how 35 of 101 stored cards came to hold
+	// a broken `[Silence](...)` link.
+	if context := incidentContextField(inc); context != "" {
+		fields = append(fields, discordEmbedField{Name: "Context", Value: context, Inline: false})
+	}
+	if links := incidentLinksField(inc); links != "" {
+		fields = append(fields, discordEmbedField{Name: "Links", Value: links, Inline: false})
+	}
+
 	for i := range fields {
 		fields[i].Name = truncateRunes(fields[i].Name, discordMaxFieldName)
 		fields[i].Value = truncateRunes(fields[i].Value, discordMaxFieldValue)
@@ -808,7 +888,11 @@ func buildIncidentEmbed(report models.Report, inc models.Incident, evList []mode
 	}
 
 	return discordEmbed{
-		Title:       truncateRunes(title, discordMaxTitle),
+		Title: truncateRunes(title, discordMaxTitle),
+		// The description is plain prose and bullet lines only: every hyperlink
+		// moved to the Links field, so this final guard can no longer cut one in
+		// half. The whole message is rejected by Discord if any single embed
+		// exceeds the limit, so the guard has to stay.
 		Description: truncateRunes(formatIncidentFindings(inc, evList), discordMaxDescription),
 		Color:       incidentColor(inc),
 		Fields:      fields,
@@ -920,10 +1004,12 @@ func formatIncidentFindings(inc models.Incident, evList []models.Evidence) strin
 			facts = append(facts, ev)
 		}
 	}
+	facts = readerFacts(facts, inc)
+
 	var sb strings.Builder
 	sb.WriteString("**What we know**\n")
 	if context := incidentAlertContextBlock(inc); context != "" {
-		sb.WriteString(truncateRunes(context, 700) + "\n")
+		sb.WriteString(context + "\n")
 	}
 	if len(facts) == 0 && strings.TrimSpace(inc.AlertSummary+inc.AlertDescription+inc.AlertValue) == "" {
 		fmt.Fprintf(&sb, "The alert source reported %s.\n", clipSentence(inc.Title, cardEvidenceLimit))
@@ -931,23 +1017,7 @@ func formatIncidentFindings(inc models.Incident, evList []models.Evidence) strin
 	if len(facts) > 0 {
 		fmt.Fprintf(&sb, "%s%s\n", clipSentence(facts[0].Content, cardEvidenceLimit), evidenceSourceSuffix(facts[0]))
 	}
-	if cause != nil && cause.Type != "unknown" {
-		if cause.Type == "hypothesis" {
-			fmt.Fprintf(&sb, "\n**Possible cause** _(hypothesis, %.0f%% confidence)_\n", cause.Confidence*100)
-		} else {
-			sb.WriteString("\n**Likely cause**\n")
-		}
-		fmt.Fprintf(&sb, "%s%s\n", clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
-	}
-	sb.WriteString("\n**What is not established**\n")
-	switch {
-	case cause == nil:
-		sb.WriteString("The causal mechanism is unestablished.\n")
-	case cause.Type == "unknown":
-		fmt.Fprintf(&sb, "%s\n", clipSentence(cause.Content, cardEvidenceLimit))
-	default:
-		sb.WriteString("The proposed mechanism still needs confirmation.\n")
-	}
+	writeCauseBlock(&sb, cause)
 	if len(harnessGaps) > 0 {
 		fmt.Fprintf(&sb, "**Investigation incomplete** · %s\n", summarizeHarnessGaps(harnessGaps))
 	} else if len(evList) == 0 {
@@ -955,17 +1025,191 @@ func formatIncidentFindings(inc models.Incident, evList []models.Evidence) strin
 	}
 	if len(gaps) > 0 {
 		gap := gaps[0]
-		fmt.Fprintf(&sb, "• %s%s\n", clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
+		fmt.Fprintf(&sb, "**Evidence gap** · %s%s\n", clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
 	}
 	fmt.Fprintf(&sb, "\n**Next check**\n%s\n", clipSentence(incidentNextCheck(inc, actions), cardActionLimit))
 	if len(facts) > 1 {
 		sb.WriteString("\n**Supporting evidence**\n")
-		for _, fact := range facts[1:] {
+		supporting := facts[1:]
+		if len(supporting) > cardSupportingLimit {
+			supporting = supporting[:cardSupportingLimit]
+		}
+		for _, fact := range supporting {
 			fmt.Fprintf(&sb, "• %s%s\n", clipSentence(fact.Content, cardEvidenceLimit), evidenceSourceSuffix(fact))
 		}
 	}
 	return sb.String()
 }
+
+// writeCauseBlock renders the causal verdict as one heading and one sentence.
+//
+// The previous shape printed a `**What is not established**` heading followed by
+// a fixed sentence — "The proposed mechanism still needs confirmation." — on
+// 32% of cards, and "Root cause unknown. Available observations establish the
+// symptom." on 65%. Neither is a finding. The heading now follows the evidence
+// instead of asserting its absence: a cause, a labelled hypothesis with its
+// confidence, or a plain statement that none was established.
+func writeCauseBlock(sb *strings.Builder, cause *models.Evidence) {
+	sb.WriteString("\n")
+	switch {
+	case cause == nil:
+		sb.WriteString("**Cause not established** · The investigation recorded no causal finding.\n")
+	case cause.Type == "unknown":
+		fmt.Fprintf(sb, "**Cause not established** · %s\n", clipSentence(cause.Content, cardEvidenceLimit))
+	case cause.Type == "hypothesis":
+		fmt.Fprintf(sb, "**Possible cause** _(unconfirmed, %.0f%% confidence)_\n%s%s\n",
+			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
+	default:
+		fmt.Fprintf(sb, "**Likely cause** _(%.0f%% confidence)_\n%s%s\n",
+			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
+	}
+}
+
+// readerFacts turns the raw fact list into what is worth rendering.
+//
+// Findings arrive in the order the investigation produced them, which means the
+// same series queried through several windows, series that never left zero, and
+// restatements of the alert the card already shows. Across the stored corpus
+// that left 63% of bullets as sampled-telemetry narration and 14% of cards
+// carrying an exact duplicate. The card shows observations; the stored evidence
+// keeps everything.
+func readerFacts(facts []models.Evidence, inc models.Incident) []models.Evidence {
+	out := make([]models.Evidence, 0, len(facts))
+	seen := make(map[string]struct{}, len(facts))
+	hasAlertValue := strings.TrimSpace(inc.AlertSummary+inc.AlertDescription+inc.AlertValue) != ""
+
+	for _, ev := range facts {
+		if isAlertRestatement(ev) {
+			// The card's lead already carries the alert's summary, description
+			// and measurement. Repeating them as a "finding" was 29% of every
+			// card's text and told the reader nothing they had not just read.
+			continue
+		}
+		if hasAlertValue && strings.HasPrefix(ev.Content, "Alert payload reported ") {
+			continue
+		}
+		if isZeroValuedSeries(ev.Content) {
+			// A series that never left zero explains nothing about an incident.
+			continue
+		}
+		key := observationKey(ev.Content)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, ev)
+	}
+	return out
+}
+
+// isAlertRestatement reports whether the fact only restates the alert's firing
+// state. The condition evaluator runs periodically and reports "firing at T"
+// after every evaluation; the card already states the observed state in its
+// headline.
+func isAlertRestatement(ev models.Evidence) bool {
+	if ev.Source != "alert" {
+		return false
+	}
+	return strings.HasPrefix(ev.SourceDetail, "condition evaluator=") ||
+		strings.HasPrefix(ev.Content, "The authoritative alert source reports the exact condition instance")
+}
+
+// zeroValuedSeries matches an observation whose peak is zero. The investigator
+// reports the peak of every scoped series; a peak of 0 means the signal was
+// flat at its floor for the whole window.
+func isZeroValuedSeries(content string) bool {
+	const marker = "peaked at 0"
+	i := strings.Index(content, marker)
+	if i < 0 {
+		return false
+	}
+	rest := content[i+len(marker):]
+	// "peaked at 0" is only a zero when nothing continues the number: "0.02"
+	// and "00" are measurements, not a flat floor.
+	if rest == "" {
+		return true
+	}
+	if isDigitByte(rest[0]) {
+		return false
+	}
+	if rest[0] == '.' && len(rest) > 1 && isDigitByte(rest[1]) {
+		return false
+	}
+	return true
+}
+
+// observationKey collapses observations of the same series sampled through
+// different query windows.
+//
+// The investigation re-queries the same selector with slightly different end
+// times, so one series arrives three times with identical text except for the
+// clock. Normalising only the timestamps makes those compare equal while
+// leaving the measured values in the key, so two observations that actually
+// saw different values both survive.
+func observationKey(content string) string {
+	return strings.Join(strings.Fields(clockStripped(content)), " ")
+}
+
+// clockStripped replaces clock times and calendar dates with a placeholder.
+//
+// Only digits that form a time are replaced. Replacing every number would make
+// "2 of 5 samples failed" and "3 of 5 samples failed" the same observation and
+// silently drop one of them.
+func clockStripped(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if _, end, ok := clockTimeAt(s, i); ok {
+			b.WriteString(timePlaceholder)
+			i = end
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+const timePlaceholder = "<t>"
+
+// clockTimeAt matches "HH:MM", "HH:MM:SS" and "YYYY-MM-DD ... " date shapes at
+// position i. It returns the match bounds and whether one was found.
+func clockTimeAt(s string, i int) (start, end int, ok bool) {
+	if i > 0 && isDigitByte(s[i-1]) {
+		return 0, 0, false
+	}
+	if !isDigitByte(s[i]) {
+		return 0, 0, false
+	}
+	digitsThenColon := func(at int) bool {
+		n := 0
+		for at < len(s) && isDigitByte(s[at]) {
+			at++
+			n++
+		}
+		return n == 2 && at < len(s) && s[at] == ':'
+	}
+	if !digitsThenColon(i) {
+		// Date prefix: 2026-12-14 followed by a time or nothing.
+		if len(s) >= i+4 && isDigitByte(s[i+1]) && isDigitByte(s[i+2]) && isDigitByte(s[i+3]) && i+4 < len(s) && s[i+4] == '-' {
+			at := i + 4
+			if at+2 < len(s) && isDigitByte(s[at+1]) && isDigitByte(s[at+2]) {
+				return i, at + 3, true
+			}
+		}
+		return 0, 0, false
+	}
+	at := i + 3
+	if at+2 < len(s) && isDigitByte(s[at]) && isDigitByte(s[at+1]) && s[at+2] == ':' {
+		at += 3
+		if at+1 < len(s) && isDigitByte(s[at]) && isDigitByte(s[at+1]) {
+			at += 2
+		}
+	}
+	return i, at, true
+}
+
+func isDigitByte(b byte) bool { return b >= '0' && b <= '9' }
 
 func incidentNextCheck(inc models.Incident, actions []models.Evidence) string {
 	for _, action := range actions {
