@@ -1644,3 +1644,60 @@ func TestClockStrippingKeepsGenuinelyDifferentObservations(t *testing.T) {
 		t.Errorf("observations with different values must not collapse: %q", distinctValues)
 	}
 }
+
+// TestEvidenceClipsAtSentenceBoundaries pins the readability fix for supporting
+// evidence. Evidence facts are several short sentences; clipping at a word
+// boundary produced bullets that ended in dangling fragments like "The…" and
+// "This was measured within the…", which read as corruption rather than an
+// excerpt. A bullet must end on a complete sentence, or fall back to a word
+// boundary cut only when the first sentence alone exceeds the budget.
+func TestEvidenceClipsAtSentenceBoundaries(t *testing.T) {
+	long := "Traefik open connections (entrypoint=https, instance=10.41.34.49:8899) peaked at 37 (unit unknown) at 13:27:40 WIB; the last queried value was 32 at 13:28:40 WIB. The last sample before onset was 8 at 13:26:40 WIB. The lowest sample during the incident was 22 at 13:27:40 WIB. This was measured within the incident's cluster."
+	got := clipSentences(long, cardEvidenceLimit)
+
+	if len([]rune(got)) > cardEvidenceLimit {
+		t.Fatalf("clip exceeded the limit: %d runes", len([]rune(got)))
+	}
+	if !strings.HasSuffix(got, ".") {
+		t.Errorf("a multi-sentence bullet must end on a complete sentence, got %q", got)
+	}
+	if strings.Contains(got, "The…") || strings.Contains(got, "This was measured within the…") {
+		t.Errorf("dangling fragment survived clipping: %q", got)
+	}
+	// A decimal point must not split a sentence.
+	if strings.Contains(got, "49. ") || strings.Contains(got, "37. ") {
+		t.Errorf("decimal point split a sentence: %q", got)
+	}
+
+	// One long sentence with no sentence boundary falls back to a word cut.
+	oneSentence := "The node ran out of memory because the wazuh container leaked heap steadily for a very long time without any alert firing at all"
+	short := clipSentences(oneSentence, 30)
+	if !strings.HasSuffix(short, "…") || len([]rune(short)) > 31 {
+		t.Errorf("single long sentence must fall back to a word-boundary clip, got %q", short)
+	}
+}
+
+// TestAlertContextIsQuotedAndNotDoubleEscaped pins two formatting defects seen
+// in delivered payloads: source-rule annotations arrived double-escaped
+// ("kube\\\_cluster") because clipSentence already escapes markdown, and the
+// quoted alert text ran straight into the investigation bullet with no visual
+// separation.
+func TestAlertContextIsQuotedAndNotDoubleEscaped(t *testing.T) {
+	inc := models.Incident{
+		ID: "inc_q", Title: "Pods Pending", Status: "open", Severity: "warning",
+		StartedAt:    time.Now().Add(-5 * time.Minute),
+		AlertSummary: "Pods Pending in kube_cluster: 1",
+		AlertValue:   "1 pods",
+	}
+	card := buildIncidentEmbed(models.Report{ReportType: "high_severity", Timezone: "UTC"}, inc, nil, "newly_started")
+
+	if strings.Contains(card.Description, `kube\\\_cluster`) {
+		t.Errorf("alert summary was double-escaped:\n%s", card.Description)
+	}
+	if !strings.Contains(card.Description, `> **Pods Pending in kube\_cluster: 1**`) {
+		t.Errorf("alert summary must be a quoted block:\n%s", card.Description)
+	}
+	if !strings.Contains(card.Description, "> **Value:** 1 pods") {
+		t.Errorf("alert value must be part of the quoted block:\n%s", card.Description)
+	}
+}

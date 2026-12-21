@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
@@ -325,7 +326,7 @@ func digestLateRecoveries(sb *strings.Builder, incidents []models.Incident, loc 
 		g := groups[key]
 		fmt.Fprintf(sb, "• %s **%s**", severityColor(g.severity), escapeDiscordMarkdown(g.title))
 		if affected := strings.Join(g.affected, ", "); affected != "" {
-			fmt.Fprintf(sb, " · %s", escapeDiscordMarkdown(clipSentence(affected, digestObservationLimit)))
+			fmt.Fprintf(sb, " · %s", clipSentence(affected, digestObservationLimit))
 		}
 		// Full date, not clock time: a condition that recovered after the
 		// period closed may have done so the next day, and "01:00 WIB" alone
@@ -484,6 +485,63 @@ func clipSentence(s string, limit int) string {
 		cut = cut[:idx]
 	}
 	return truncateRunes(escapeDiscordMarkdown(strings.TrimRight(cut, " ,.;:"))+"…", limit)
+}
+
+// clipSentences shortens text to at most limit runes, ending on a complete
+// sentence whenever one fits. Evidence is written as several short sentences;
+// cutting at a word boundary left reported bullets ending in dangling
+// fragments like "The…", which read as corruption rather than an excerpt. When
+// the first sentence alone exceeds the budget it falls back to a word boundary
+// cut.
+func clipSentences(s string, limit int) string {
+	flat := plainTypography(strings.Join(strings.Fields(s), " "))
+	sentences := splitSentences(flat)
+	if len(sentences) <= 1 {
+		return clipSentence(flat, limit)
+	}
+	var kept []string
+	used := 0
+	for _, sentence := range sentences {
+		escaped := escapeDiscordMarkdown(sentence)
+		n := len([]rune(escaped))
+		if len(kept) > 0 {
+			n++ // joining space
+		}
+		if used+n > limit {
+			break
+		}
+		kept = append(kept, escaped)
+		used += n
+	}
+	if len(kept) == 0 {
+		return clipSentence(flat, limit)
+	}
+	return strings.Join(kept, " ")
+}
+
+// splitSentences divides text after sentence-ending punctuation that is
+// followed by whitespace or the end of the string. Decimals ("49.99") and IP
+// addresses have no space after the dot and are left intact.
+func splitSentences(s string) []string {
+	runes := []rune(s)
+	var out []string
+	start := 0
+	for i, r := range runes {
+		if r != '.' && r != '?' && r != '!' {
+			continue
+		}
+		if i+1 < len(runes) && !unicode.IsSpace(runes[i+1]) {
+			continue
+		}
+		if sentence := strings.TrimSpace(string(runes[start : i+1])); sentence != "" {
+			out = append(out, sentence)
+		}
+		start = i + 1
+	}
+	if tail := strings.TrimSpace(string(runes[start:])); tail != "" {
+		out = append(out, tail)
+	}
+	return out
 }
 
 // plainTypography replaces em and en dashes with plain punctuation.
@@ -884,13 +942,19 @@ func reportFooter(report models.Report) *discordEmbedFooter {
 func incidentAlertContextBlock(inc models.Incident) string {
 	var lines []string
 	if summary := strings.TrimSpace(inc.AlertSummary); summary != "" {
-		lines = append(lines, "**"+escapeDiscordMarkdown(clipSentence(summary, cardAlertSummaryLimit))+"**")
+		lines = append(lines, "**"+clipSentence(summary, cardAlertSummaryLimit)+"**")
 	}
 	if description := strings.TrimSpace(inc.AlertDescription); description != "" {
-		lines = append(lines, escapeDiscordMarkdown(clipSentence(description, cardAlertDescriptionLimit)))
+		lines = append(lines, clipSentence(description, cardAlertDescriptionLimit))
 	}
 	if value := strings.TrimSpace(inc.AlertValue); value != "" {
-		lines = append(lines, "**Value:** "+escapeDiscordMarkdown(clipSentence(value, cardAlertSummaryLimit)))
+		lines = append(lines, "**Value:** "+clipSentence(value, cardAlertSummaryLimit))
+	}
+	// The source rule's annotation is quoted, not narrated: Discord's blockquote
+	// gives it a left bar that separates what the alert said from what the
+	// investigation found, so the two do not read as one paragraph.
+	for i, line := range lines {
+		lines[i] = "> " + line
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1154,35 +1218,35 @@ func formatIncidentFindings(inc models.Incident, evList []models.Evidence) strin
 	facts = readerFacts(facts, inc)
 
 	var sb strings.Builder
-	sb.WriteString("**What we know**\n")
+	sb.WriteString("🔍 **What we know**\n")
 	if context := incidentAlertContextBlock(inc); context != "" {
-		sb.WriteString(context + "\n")
+		sb.WriteString("\n" + context + "\n")
 	}
 	if len(facts) == 0 && strings.TrimSpace(inc.AlertSummary+inc.AlertDescription+inc.AlertValue) == "" {
-		fmt.Fprintf(&sb, "The alert source reported %s.\n", clipSentence(inc.Title, cardEvidenceLimit))
+		fmt.Fprintf(&sb, "\nThe alert source reported %s.\n", clipSentence(inc.Title, cardEvidenceLimit))
 	}
 	if len(facts) > 0 {
-		fmt.Fprintf(&sb, "%s%s\n", clipSentence(facts[0].Content, cardEvidenceLimit), evidenceSourceSuffix(facts[0]))
+		fmt.Fprintf(&sb, "\n• %s%s\n", clipSentences(facts[0].Content, cardEvidenceLimit), evidenceSourceSuffix(facts[0]))
 	}
 	writeCauseBlock(&sb, cause)
 	if len(harnessGaps) > 0 {
-		fmt.Fprintf(&sb, "**Investigation incomplete** · %s\n", summarizeHarnessGaps(harnessGaps))
+		fmt.Fprintf(&sb, "\n⚠️ **Investigation incomplete** · %s\n", summarizeHarnessGaps(harnessGaps))
 	} else if len(evList) == 0 {
-		sb.WriteString("**Investigation incomplete** · No investigation evidence was available.\n")
+		sb.WriteString("\n⚠️ **Investigation incomplete** · No investigation evidence was available.\n")
 	}
 	if len(gaps) > 0 {
 		gap := gaps[0]
-		fmt.Fprintf(&sb, "**Evidence gap** · %s%s\n", clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
+		fmt.Fprintf(&sb, "\n⚠️ **Evidence gap** · %s%s\n", clipSentence(gap.Content, cardEvidenceLimit), evidenceSourceSuffix(gap))
 	}
-	fmt.Fprintf(&sb, "\n**Next check**\n%s\n", clipSentence(incidentNextCheck(inc, actions), cardActionLimit))
+	fmt.Fprintf(&sb, "\n🛠 **Next check**\n%s\n", clipSentence(incidentNextCheck(inc, actions), cardActionLimit))
 	if len(facts) > 1 {
-		sb.WriteString("\n**Supporting evidence**\n")
+		sb.WriteString("\n📊 **Supporting evidence**\n")
 		supporting := facts[1:]
 		if len(supporting) > cardSupportingLimit {
 			supporting = supporting[:cardSupportingLimit]
 		}
 		for _, fact := range supporting {
-			fmt.Fprintf(&sb, "• %s%s\n", clipSentence(fact.Content, cardEvidenceLimit), evidenceSourceSuffix(fact))
+			fmt.Fprintf(&sb, "• %s%s\n", clipSentences(fact.Content, cardEvidenceLimit), evidenceSourceSuffix(fact))
 		}
 	}
 	return sb.String()
@@ -1200,7 +1264,7 @@ func writeCauseBlock(sb *strings.Builder, cause *models.Evidence) {
 	sb.WriteString("\n")
 	switch {
 	case cause == nil:
-		sb.WriteString("**Cause not established** · The investigation recorded no causal finding.\n")
+		sb.WriteString("❓ **Cause not established** · The investigation recorded no causal finding.\n")
 	case cause.Type == "unknown":
 		// The investigator's fallback verdict is the fixed sentence
 		// "Root cause unknown." — the heading already says exactly that, so
@@ -1208,15 +1272,15 @@ func writeCauseBlock(sb *strings.Builder, cause *models.Evidence) {
 		// Any other unknown content names a specific limitation (provider
 		// unavailable, no observations) and is worth showing.
 		if reason := causeUnknownReason(cause.Content); reason != "" {
-			fmt.Fprintf(sb, "**Cause not established** · %s\n", clipSentence(reason, cardEvidenceLimit))
+			fmt.Fprintf(sb, "❓ **Cause not established** · %s\n", clipSentence(reason, cardEvidenceLimit))
 		} else {
-			sb.WriteString("**Cause not established**\n")
+			sb.WriteString("❓ **Cause not established**\n")
 		}
 	case cause.Type == "hypothesis":
-		fmt.Fprintf(sb, "**Possible cause** _(unconfirmed, %.0f%% confidence)_\n%s%s\n",
+		fmt.Fprintf(sb, "💭 **Possible cause** · unconfirmed · %.0f%% confidence\n%s%s\n",
 			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
 	default:
-		fmt.Fprintf(sb, "**Likely cause** _(%.0f%% confidence)_\n%s%s\n",
+		fmt.Fprintf(sb, "🎯 **Likely cause** · %.0f%% confidence\n%s%s\n",
 			cause.Confidence*100, clipSentence(cause.Content, cardCauseLimit), evidenceSourceSuffix(*cause))
 	}
 }
